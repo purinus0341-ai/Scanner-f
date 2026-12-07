@@ -14,6 +14,7 @@ use crate::config::ScannerConfig;
 use crate::indicators::MtfTradeLevels;
 use crate::models::{SignalCategory, SignalDirection};
 use crate::notifier::{format_price, AlertNotifier};
+use crate::signal_stats::{build_signal_stats_from_csv, SignalStatsReport};
 use crate::strategy::{record_strategy_closed_trade, StrategyPerfStats, TradingStrategy};
 
 const CSV_HEADER: &str = "timestamp,trade_id,event,symbol,side,stars,timeframe,signal,entry_price,exec_price,closed_pct,margin_used,leverage,gross_pnl_usdt,fee_usdt,net_pnl_usdt,balance_after_usdt,equity_after_usdt,note,strategy\n";
@@ -427,6 +428,14 @@ impl PaperTrader {
         }
         rows.reverse();
         rows
+    }
+
+    /// Builds per-signal / side / stars / exit-reason performance stats from the trades CSV.
+    pub fn signal_stats_report(&self) -> SignalStatsReport {
+        match fs::read_to_string(&self.config.paper_trades_csv) {
+            Ok(content) => build_signal_stats_from_csv(&content),
+            Err(_) => SignalStatsReport::default(),
+        }
     }
 
     fn save_state_sync(&self, state: &PaperPortfolioState) -> Result<()> {

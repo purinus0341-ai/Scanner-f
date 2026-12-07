@@ -10,6 +10,7 @@ use crate::binance::BinanceFuturesClient;
 use crate::config::ScannerConfig;
 use crate::notifier::{format_price, html_escape, AlertNotifier};
 use crate::paper_trader::{CsvTradeRow, PaperPortfolioState, PaperSide, PaperTrader};
+use crate::signal_stats::{GroupPerf, SignalStatsReport};
 use crate::strategy::TradingStrategy;
 
 #[derive(Clone)]
@@ -280,6 +281,11 @@ impl TelegramBotController {
                 };
                 let _ = self.notifier.send_telegram_html(&html_text, Some(kb)).await;
             }
+            "/stats" | "/signals" | "/signalstats" => {
+                let report = self.paper_trader.signal_stats_report();
+                let (html_text, kb) = render_signal_stats_html(&report);
+                let _ = self.notifier.send_telegram_html(&html_text, Some(kb)).await;
+            }
             "/history" => {
                 let rows = self.paper_trader.recent_csv_events(10);
                 let (html_text, kb) = render_history_html(&rows);
@@ -327,6 +333,7 @@ impl TelegramBotController {
                     "• /settings — เปิดหน้าตั้งค่า Max ไม้ / ขนาด% / Leverage / ดาว\n",
                     "• /set — ปรับค่าเอง เช่น <code>/set max 8 lev 15</code> หรือ <code>/set strategy trend</code> หรือ <code>/set default</code>\n",
                     "• /history — ดูประวัติการเทรด 10 รายการล่าสุด\n",
+                    "• /stats — สถิติแยกตามประเภทสัญญาณ / ฝั่ง / ดาว / วิธีปิดไม้ (ดูว่าสัญญาณไหนทำให้ขาดทุน)\n",
                     "• /scan — สแกนตลาดและอัปเดตราคาทันที\n",
                     "• /pause — พักการเปิดออเดอร์ใหม่ชั่วคราว\n",
                     "• /resume — เปิดรับออเดอร์ใหม่อีกครั้ง\n",
@@ -523,6 +530,17 @@ impl TelegramBotController {
                     .await;
                 let rows = self.paper_trader.recent_csv_events(10);
                 let (html_text, kb) = render_history_html(&rows);
+                let _ = self
+                    .notifier
+                    .edit_telegram_html(chat_id, msg_id, &html_text, Some(kb))
+                    .await;
+            }
+            "paper:stats" => {
+                self.notifier
+                    .answer_telegram_callback(cb_id, Some("📊 คำนวณสถิติแยกสัญญาณล่าสุดแล้ว"), false)
+                    .await;
+                let report = self.paper_trader.signal_stats_report();
+                let (html_text, kb) = render_signal_stats_html(&report);
                 let _ = self
                     .notifier
                     .edit_telegram_html(chat_id, msg_id, &html_text, Some(kb))
@@ -997,6 +1015,7 @@ pub fn render_dashboard_html(
             toggle_btn,
             json!({ "text": "🔍 สแกนทันที", "callback_data": "paper:scan" }),
         ],
+        vec![json!({ "text": "📊 สถิติแยกตามสัญญาณ", "callback_data": "paper:stats" })],
     ];
 
     if !state.open_positions.is_empty() {
@@ -1398,6 +1417,236 @@ pub fn render_history_html(rows: &[CsvTradeRow]) -> (String, Value) {
     (lines.join("\n"), kb)
 }
 
+/// Short Thai/emoji label for a signal category key stored in the trades CSV.
+fn signal_label(key: &str) -> String {
+    let label = match key {
+        "PRICE_PUMP" | "PUMP" => "🚀 Pump",
+        "PRICE_DUMP" | "DUMP" => "🩸 Dump",
+        "VOLUME_SPIKE" | "VOL_SPIKE" => "📊 Vol Spike",
+        "RSI_OVERBOUGHT" | "RSI_OB" => "🔥 RSI OB",
+        "RSI_OVERSOLD" | "RSI_OS" => "🧊 RSI OS",
+        "EMA_BULL_CROSS" | "EMA_BULL" => "📈 EMA ตัดขึ้น",
+        "EMA_BEAR_CROSS" | "EMA_BEAR" => "📉 EMA ตัดลง",
+        "BB_UPPER_BREAK" | "BB_UPPER" => "⚡ BB บน",
+        "BB_LOWER_BREAK" | "BB_LOWER" => "⚠️ BB ล่าง",
+        "FUNDING_EXTREME" | "FUNDING" => "💰 Funding",
+        "OI_SPIKE" => "📦 OI Spike",
+        "LIQUIDATION" => "💥 Liquidation",
+        other => return html_escape(other),
+    };
+    label.to_string()
+}
+
+fn exit_label(key: &str) -> String {
+    let label = match key {
+        "STOP_LOSS" => "🛑 โดน SL เต็ม",
+        "BREAKEVEN_SL" => "🛡️ ชน TP1 แล้วกันทุน",
+        "TRAILING_SL_TP1" => "🔒 ชน TP2 แล้วล็อก TP1",
+        "TP3_FULL_CLOSE" => "🏆 ครบ TP3",
+        "MANUAL_CLOSE" => "❌ ปิดเอง",
+        other => return html_escape(other),
+    };
+    label.to_string()
+}
+
+fn fmt_pf(perf: &GroupPerf) -> String {
+    match perf.profit_factor() {
+        Some(pf) => format!("{:.2}", pf),
+        None if perf.wins > 0 => "∞".to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn perf_line(label: &str, perf: &GroupPerf) -> String {
+    let icon = if perf.net_pnl >= 0.0 { "🟢" } else { "🔴" };
+    format!(
+        "{} <b>{}</b> {} ไม้ | WR <code>{:.0}%</code> ({}W/{}L) | PF <code>{}</code> | <code>{:+.2}</code>",
+        icon,
+        label,
+        perf.trades,
+        perf.win_rate_pct(),
+        perf.wins,
+        perf.losses,
+        fmt_pf(perf),
+        perf.net_pnl
+    )
+}
+
+/// Renders the per-signal performance analytics page (worst groups first).
+pub fn render_signal_stats_html(report: &SignalStatsReport) -> (String, Value) {
+    let mut lines = vec![
+        "📊 <b>สถิติแยกตามประเภทสัญญาณ (Paper Trading)</b>".to_string(),
+        "<i>เรียงจากขาดทุนมากสุด → กำไรมากสุด | PF = กำไรรวม ÷ ขาดทุนรวม (ต่ำกว่า 1 = เสียเงิน)</i>".to_string(),
+        String::new(),
+    ];
+
+    let kb = json!([[
+        { "text": "🔄 รีเฟรชสถิติ", "callback_data": "paper:stats" },
+        { "text": "⬅️ กลับหน้าพอร์ต", "callback_data": "paper:refresh" }
+    ]]);
+
+    let t = &report.total;
+    if t.trades == 0 {
+        lines.push("ยังไม่มีไม้ที่ปิดแล้วในไฟล์ประวัติ (paper_trades.csv)".to_string());
+        if report.still_open > 0 {
+            lines.push(format!("⏳ กำลังถืออยู่ {} ไม้ — รอปิดก่อนจึงจะนับสถิติ", report.still_open));
+        }
+        return (lines.join("\n"), kb);
+    }
+
+    lines.push(format!(
+        "🧮 <b>รวม:</b> {} ไม้ | WR <code>{:.1}%</code> | PF <code>{}</code> | สุทธิ <code>{:+.2} USDT</code>",
+        t.trades,
+        t.win_rate_pct(),
+        fmt_pf(t),
+        t.net_pnl
+    ));
+    lines.push(format!(
+        "• เฉลี่ยไม้ชนะ <code>+{:.2}</code> | เฉลี่ยไม้แพ้ <code>-{:.2}</code> | เฉลี่ยต่อไม้ <code>{:+.2}</code>",
+        t.avg_win(),
+        t.avg_loss(),
+        t.avg_pnl()
+    ));
+    let tp1_rate = report.reached_tp1 as f64 / t.trades as f64 * 100.0;
+    lines.push(format!(
+        "• ไปถึง TP1: <code>{}/{}</code> ไม้ ({:.0}%)",
+        report.reached_tp1, t.trades, tp1_rate
+    ));
+    if let (Some(w), Some(l)) = (report.avg_hold_mins_win, report.avg_hold_mins_loss) {
+        lines.push(format!(
+            "• ถือเฉลี่ย: ไม้ชนะ <code>{:.0} นาที</code> | ไม้แพ้ <code>{:.0} นาที</code>",
+            w, l
+        ));
+    }
+    if report.still_open > 0 {
+        lines.push(format!("• ⏳ ยังถืออยู่ {} ไม้ (ไม่นับในสถิติ)", report.still_open));
+    }
+
+    lines.push(String::new());
+    lines.push("📌 <b>แยกตามสัญญาณ:</b>".to_string());
+    for (k, p) in &report.by_signal {
+        lines.push(perf_line(&signal_label(k), p));
+    }
+
+    lines.push(String::new());
+    lines.push("↕️ <b>แยกฝั่ง:</b>".to_string());
+    for (k, p) in &report.by_side {
+        let label = match k.as_str() {
+            "LONG" => "🟢 LONG".to_string(),
+            "SHORT" => "🔴 SHORT".to_string(),
+            other => html_escape(other),
+        };
+        lines.push(perf_line(&label, p));
+    }
+
+    lines.push(String::new());
+    lines.push("⭐ <b>แยกตามดาว:</b>".to_string());
+    for (k, p) in &report.by_stars {
+        lines.push(perf_line(&format!("{}⭐", html_escape(k)), p));
+    }
+
+    if report.by_timeframe.len() > 1 {
+        lines.push(String::new());
+        lines.push("⏱️ <b>แยกตาม TF ที่เกิดสัญญาณ:</b>".to_string());
+        for (k, p) in &report.by_timeframe {
+            lines.push(perf_line(&html_escape(k), p));
+        }
+    }
+
+    if report.by_strategy.len() > 1 {
+        lines.push(String::new());
+        lines.push("🎯 <b>แยกตามกลยุทธ์ตอนเปิดไม้:</b>".to_string());
+        for (k, p) in &report.by_strategy {
+            let label = TradingStrategy::from_str_lossy(k)
+                .map(|s| s.short_tag().to_string())
+                .unwrap_or_else(|| k.clone());
+            lines.push(perf_line(&html_escape(&label), p));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push("🚪 <b>แยกตามวิธีปิดไม้:</b>".to_string());
+    for (k, p) in report.by_exit.iter() {
+        lines.push(format!(
+            "• {}: {} ไม้ (<code>{:+.2}</code>)",
+            exit_label(k),
+            p.trades,
+            p.net_pnl
+        ));
+    }
+
+    let worst: Vec<&(String, GroupPerf)> = report
+        .by_symbol
+        .iter()
+        .filter(|(_, p)| p.net_pnl < 0.0)
+        .take(5)
+        .collect();
+    if !worst.is_empty() {
+        lines.push(String::new());
+        lines.push("🪙 <b>5 เหรียญที่เสียหนักสุด:</b>".to_string());
+        for (k, p) in worst {
+            lines.push(format!(
+                "• <b>{}</b> {} ไม้ ({}W/{}L) <code>{:+.2}</code>",
+                html_escape(k),
+                p.trades,
+                p.wins,
+                p.losses,
+                p.net_pnl
+            ));
+        }
+    }
+
+    // Auto insights: flag clearly losing signals with a meaningful sample size.
+    const MIN_SAMPLE: u64 = 5;
+    let losers: Vec<String> = report
+        .by_signal
+        .iter()
+        .filter(|(_, p)| {
+            p.trades >= MIN_SAMPLE && p.net_pnl < 0.0 && p.profit_factor().map(|pf| pf < 0.8).unwrap_or(false)
+        })
+        .map(|(k, p)| format!("{} (PF {})", signal_label(k), fmt_pf(p)))
+        .collect();
+    let winners: Vec<String> = report
+        .by_signal
+        .iter()
+        .rev()
+        .filter(|(_, p)| p.trades >= MIN_SAMPLE && p.net_pnl > 0.0)
+        .map(|(k, p)| format!("{} (PF {})", signal_label(k), fmt_pf(p)))
+        .collect();
+
+    lines.push(String::new());
+    lines.push("💡 <b>ข้อสังเกตอัตโนมัติ</b> (นับเฉพาะสัญญาณที่มี ≥5 ไม้):".to_string());
+    if losers.is_empty() && winners.is_empty() {
+        lines.push("• ข้อมูลยังน้อยเกินไป รอให้มีไม้ปิดเพิ่มก่อนสรุป".to_string());
+    } else {
+        if !losers.is_empty() {
+            lines.push(format!("• 🔴 สัญญาณที่ฉุดพอร์ต: {}", losers.join(", ")));
+        }
+        if !winners.is_empty() {
+            lines.push(format!("• 🟢 สัญญาณที่ทำกำไรได้: {}", winners.join(", ")));
+        }
+    }
+    if t.avg_loss() > 0.0 && t.avg_win() > 0.0 {
+        let breakeven_wr = t.avg_loss() / (t.avg_loss() + t.avg_win()) * 100.0;
+        lines.push(format!(
+            "• ด้วยขนาดกำไร/ขาดทุนเฉลี่ยตอนนี้ ต้องชนะ ≥ <code>{:.0}%</code> ถึงจะเสมอตัว (ตอนนี้ {:.0}%)",
+            breakeven_wr,
+            t.win_rate_pct()
+        ));
+    }
+
+    let mut text = lines.join("\n");
+    // Telegram hard limit is 4096 chars; keep a safety margin.
+    if text.chars().count() > 3500 {
+        text = text.chars().take(3490).collect::<String>();
+        if let Some(cut) = text.rfind('\n') {
+            text.truncate(cut);
+        }
+        text.push_str("\n…");
+    }
+    (text, kb)
+}
+
 pub fn render_close_all_confirm_html(state: &PaperPortfolioState) -> (String, Value) {
     if state.open_positions.is_empty() {
         return (
@@ -1483,10 +1732,38 @@ mod tests {
         assert!(html.contains("กันทุน BE (ถือ 75%)"));
         assert!(html.contains("10x | ไม้ละ 10% | สูงสุด 5 ไม้"));
         let rows = kb.as_array().unwrap();
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[3][0]["callback_data"], "paper:strategy");
-        assert_eq!(rows[3][1]["callback_data"], "paper:settings");
-        assert_eq!(rows[4][0]["callback_data"], "paper:reset_prompt");
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[2][0]["callback_data"], "paper:stats");
+        assert_eq!(rows[4][0]["callback_data"], "paper:strategy");
+        assert_eq!(rows[4][1]["callback_data"], "paper:settings");
+        assert_eq!(rows[5][0]["callback_data"], "paper:reset_prompt");
+    }
+
+    #[test]
+    fn test_render_signal_stats_page() {
+        let empty = crate::signal_stats::build_signal_stats_from_csv("");
+        let (html0, kb0) = render_signal_stats_html(&empty);
+        assert!(html0.contains("ยังไม่มีไม้ที่ปิดแล้ว"));
+        assert_eq!(kb0[0][0]["callback_data"], "paper:stats");
+
+        let mut csv = String::from("timestamp,trade_id,event,symbol,side,stars,timeframe,signal,entry_price,exec_price,closed_pct,margin_used,leverage,gross_pnl_usdt,fee_usdt,net_pnl_usdt,balance_after_usdt,equity_after_usdt,note,strategy\n");
+        for i in 0..6u64 {
+            csv.push_str(&format!("2026-12-01T00:00:00+00:00,{i},OPEN,X<{i}>USDT,LONG,2,5m+15m+1h,PRICE_PUMP,1,1,0,100,10,0,0.5,-0.5,0,0,n,BALANCED\n"));
+            csv.push_str(&format!("2026-12-01T00:05:00+00:00,{i},STOP_LOSS,X<{i}>USDT,LONG,2,5m+15m+1h,PRICE_PUMP,1,1,100,100,10,-40,0.5,-40.5,0,0,n,BALANCED\n"));
+        }
+        for i in 10..16u64 {
+            csv.push_str(&format!("2026-12-01T01:00:00+00:00,{i},OPEN,YUSDT,SHORT,3,15m+15m+1h,EMA_BEAR_CROSS,1,1,0,100,10,0,0.5,-0.5,0,0,n,TREND_FOLLOW\n"));
+            csv.push_str(&format!("2026-12-01T02:00:00+00:00,{i},TP3_FULL_CLOSE,YUSDT,SHORT,3,15m+15m+1h,EMA_BEAR_CROSS,1,1,100,100,10,30,0.5,29.5,0,0,n,TREND_FOLLOW\n"));
+        }
+        let report = crate::signal_stats::build_signal_stats_from_csv(&csv);
+        let (html, _) = render_signal_stats_html(&report);
+        assert!(html.contains("🚀 Pump"));
+        assert!(html.contains("📉 EMA ตัดลง"));
+        assert!(html.contains("สัญญาณที่ฉุดพอร์ต: 🚀 Pump"));
+        assert!(html.contains("สัญญาณที่ทำกำไรได้: 📉 EMA ตัดลง"));
+        assert!(html.contains("&lt;0&gt;"));
+        assert!(html.find("🚀 Pump").unwrap() < html.find("📉 EMA ตัดลง").unwrap());
+        assert!(html.chars().count() <= 3500);
     }
 
     #[test]

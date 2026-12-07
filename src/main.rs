@@ -5,6 +5,7 @@ pub mod models;
 pub mod notifier;
 pub mod paper_trader;
 pub mod scanner;
+pub mod signal_stats;
 pub mod strategy;
 pub mod telegram_bot;
 

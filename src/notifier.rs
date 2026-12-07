@@ -295,6 +295,7 @@ impl AlertNotifier {
                 { "command": "settings", "description": "⚙️ ตั้งค่า Max ไม้ / ขนาด% / Leverage / ดาว" },
                 { "command": "set", "description": "🎛️ ตั้งค่าพอร์ตแบบพิมพ์เอง เช่น /set lev 15" },
                 { "command": "history", "description": "📜 ดูประวัติเทรด 10 รายการล่าสุด" },
+                { "command": "stats", "description": "📊 สถิติแยกตามประเภทสัญญาณ (หาตัวที่ทำขาดทุน)" },
                 { "command": "scan", "description": "🔍 สแกนตลาด MTF ทันที 1 รอบ" },
                 { "command": "pause", "description": "⏸️ พักการเปิดออเดอร์ใหม่ชั่วคราว" },
                 { "command": "resume", "description": "▶️ เปิดรับออเดอร์จำลองใหม่อีกครั้ง" },
