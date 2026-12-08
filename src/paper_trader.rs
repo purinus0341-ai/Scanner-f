@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -46,6 +46,14 @@ impl PaperSide {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SymbolLossRecord {
+    #[serde(default)]
+    pub recent_sl_timestamps: Vec<i64>,
+    #[serde(default)]
+    pub blocked_until_ts: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaperPosition {
     pub id: u64,
@@ -74,9 +82,13 @@ pub struct PaperPosition {
     pub remaining_fraction: f64,
     pub tp1_hit: bool,
     pub tp2_hit: bool,
+    #[serde(default)]
+    pub be_locked: bool,
     pub realized_pnl_trade: f64,
     pub fees_paid_trade: f64,
     pub last_price: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_price_received_at: Option<DateTime<Utc>>,
     pub opened_at: String,
 }
 
@@ -94,6 +106,14 @@ impl PaperPosition {
         };
         let tp3 = (100.0 - tp1 - tp2).max(5.0);
         (tp1, tp2, tp3)
+    }
+
+    pub fn is_breakeven_or_better(&self) -> bool {
+        self.be_locked
+            || match self.side {
+                PaperSide::Long => self.current_sl >= self.entry_price,
+                PaperSide::Short => self.current_sl <= self.entry_price,
+            }
     }
 
     pub fn unrealized_pnl(&self) -> f64 {
@@ -135,9 +155,19 @@ pub struct PaperPortfolioState {
     #[serde(default)]
     pub custom_min_stars: Option<u8>,
     #[serde(default)]
+    pub custom_risk_per_trade_pct: Option<f64>,
+    #[serde(default)]
     pub custom_strategy: Option<String>,
     #[serde(default)]
     pub strategy_stats: HashMap<String, StrategyPerfStats>,
+    #[serde(default)]
+    pub symbol_loss_cooldowns: HashMap<String, SymbolLossRecord>,
+    #[serde(default)]
+    pub daily_anchor_date: String,
+    #[serde(default)]
+    pub daily_start_equity: f64,
+    #[serde(default)]
+    pub daily_loss_paused_date: Option<String>,
     pub open_positions: Vec<PaperPosition>,
 }
 
@@ -171,8 +201,13 @@ impl PaperPortfolioState {
             custom_position_pct: None,
             custom_max_open_positions: None,
             custom_min_stars: None,
+            custom_risk_per_trade_pct: None,
             custom_strategy: None,
             strategy_stats: HashMap::new(),
+            symbol_loss_cooldowns: HashMap::new(),
+            daily_anchor_date: Utc::now().format("%Y-%m-%d").to_string(),
+            daily_start_equity: initial_balance,
+            daily_loss_paused_date: None,
             open_positions: Vec::new(),
         }
     }
@@ -210,11 +245,18 @@ impl PaperPortfolioState {
             .default_min_stars(cfg.paper_min_stars)
     }
 
+    pub fn effective_risk_per_trade_pct(&self, cfg: &ScannerConfig) -> f64 {
+        self.custom_risk_per_trade_pct
+            .unwrap_or(cfg.paper_risk_per_trade_pct)
+            .clamp(0.0, 10.0)
+    }
+
     pub fn has_custom_settings(&self) -> bool {
         self.custom_leverage.is_some()
             || self.custom_position_pct.is_some()
             || self.custom_max_open_positions.is_some()
             || self.custom_min_stars.is_some()
+            || self.custom_risk_per_trade_pct.is_some()
             || self.custom_strategy.is_some()
     }
 
@@ -224,6 +266,7 @@ impl PaperPortfolioState {
         fresh.custom_position_pct = self.custom_position_pct;
         fresh.custom_max_open_positions = self.custom_max_open_positions;
         fresh.custom_min_stars = self.custom_min_stars;
+        fresh.custom_risk_per_trade_pct = self.custom_risk_per_trade_pct;
         fresh.custom_strategy = self.custom_strategy.clone();
         fresh
     }
@@ -265,6 +308,87 @@ impl PaperPortfolioState {
                 self.max_drawdown_pct = dd;
             }
         }
+    }
+
+    pub fn record_symbol_stop_loss(
+        &mut self,
+        symbol: &str,
+        now_ts: i64,
+        cfg: &ScannerConfig,
+    ) -> (i64, usize) {
+        let rec = self
+            .symbol_loss_cooldowns
+            .entry(symbol.to_string())
+            .or_default();
+        let cutoff = now_ts - 86_400;
+        rec.recent_sl_timestamps.retain(|&ts| ts >= cutoff);
+        rec.recent_sl_timestamps.push(now_ts);
+        let losses_24h = rec.recent_sl_timestamps.len();
+        let cooldown_mins = if losses_24h >= 2 {
+            cfg.paper_sl_repeat_cooldown_mins
+        } else {
+            cfg.paper_sl_cooldown_mins
+        } as i64;
+        rec.blocked_until_ts = rec.blocked_until_ts.max(now_ts + cooldown_mins * 60);
+        (cooldown_mins, losses_24h)
+    }
+
+    pub fn symbol_cooldown_remaining_secs(&self, symbol: &str, now_ts: i64) -> Option<i64> {
+        self.symbol_loss_cooldowns.get(symbol).and_then(|rec| {
+            if rec.blocked_until_ts > now_ts {
+                Some(rec.blocked_until_ts - now_ts)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn active_symbol_cooldown_count(&self, now_ts: i64) -> usize {
+        self.symbol_loss_cooldowns
+            .values()
+            .filter(|rec| rec.blocked_until_ts > now_ts)
+            .count()
+    }
+
+    pub fn refresh_daily_anchor(&mut self, today_utc: &str) {
+        if self.daily_anchor_date != today_utc || self.daily_start_equity <= 0.0 {
+            self.daily_anchor_date = today_utc.to_string();
+            self.daily_start_equity = self.total_equity().max(1.0);
+            if self.daily_loss_paused_date.as_deref() != Some(today_utc) {
+                self.daily_loss_paused_date = None;
+            }
+        }
+    }
+
+    pub fn daily_pnl_pct(&self, today_utc: &str) -> f64 {
+        if self.daily_start_equity <= 0.0 || self.daily_anchor_date != today_utc {
+            0.0
+        } else {
+            ((self.total_equity() - self.daily_start_equity) / self.daily_start_equity) * 100.0
+        }
+    }
+
+    pub fn is_daily_loss_paused(&self, today_utc: &str) -> bool {
+        self.daily_loss_paused_date.as_deref() == Some(today_utc)
+    }
+
+    pub fn check_daily_loss_breaker(
+        &mut self,
+        cfg: &ScannerConfig,
+        today_utc: &str,
+    ) -> (bool, bool) {
+        self.refresh_daily_anchor(today_utc);
+        if cfg.paper_daily_loss_limit_pct <= 0.0 {
+            return (false, false);
+        }
+        if self.is_daily_loss_paused(today_utc) {
+            return (true, false);
+        }
+        if self.daily_pnl_pct(today_utc) <= -cfg.paper_daily_loss_limit_pct {
+            self.daily_loss_paused_date = Some(today_utc.to_string());
+            return (true, true);
+        }
+        (false, false)
     }
 }
 
@@ -344,6 +468,12 @@ impl PaperTrader {
     pub async fn set_paused(&self, paused: bool) -> PaperPortfolioState {
         let mut st = self.state.lock().await;
         st.paused_opening = paused;
+        if !paused {
+            let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+            st.daily_loss_paused_date = None;
+            st.daily_anchor_date = today_utc;
+            st.daily_start_equity = st.total_equity().max(1.0);
+        }
         let _ = self.save_state_sync(&st);
         st.clone()
     }
@@ -352,7 +482,7 @@ impl PaperTrader {
         let mut st = self.state.lock().await;
         st.custom_strategy = Some(strategy.key().to_string());
         // Switching strategy automatically resets custom_min_stars so the strategy's own Min Stars takes effect
-        // while Leverage, Position %, and Max Open Positions remain untouched.
+        // while Leverage, Position %, Max Open Positions, and Risk % remain untouched.
         st.custom_min_stars = None;
         let _ = self.save_state_sync(&st);
         st.clone()
@@ -364,6 +494,7 @@ impl PaperTrader {
         position_pct: Option<f64>,
         leverage: Option<f64>,
         min_stars: Option<u8>,
+        risk_per_trade_pct: Option<f64>,
     ) -> PaperPortfolioState {
         let mut st = self.state.lock().await;
         if let Some(m) = max_open_positions {
@@ -382,6 +513,11 @@ impl PaperTrader {
         if let Some(s) = min_stars {
             st.custom_min_stars = Some(s.clamp(1, 3));
         }
+        if let Some(r) = risk_per_trade_pct {
+            if r.is_finite() {
+                st.custom_risk_per_trade_pct = Some(r.clamp(0.0, 10.0));
+            }
+        }
         let _ = self.save_state_sync(&st);
         st.clone()
     }
@@ -392,6 +528,7 @@ impl PaperTrader {
         st.custom_position_pct = None;
         st.custom_max_open_positions = None;
         st.custom_min_stars = None;
+        st.custom_risk_per_trade_pct = None;
         st.custom_strategy = None;
         let _ = self.save_state_sync(&st);
         st.clone()
@@ -523,12 +660,17 @@ impl PaperTrader {
         if !self.config.paper_trading_enabled {
             return None;
         }
+        // Guard 0: Funding rate auto-trading is disabled unless explicitly enabled
+        if category == SignalCategory::FundingRateExtreme && !self.config.paper_trade_funding_signals
+        {
+            return None;
+        }
         let side = match direction {
             SignalDirection::Bullish => PaperSide::Long,
             SignalDirection::Bearish => PaperSide::Short,
             SignalDirection::Neutral => return None,
         };
-        if levels.entry_price <= 0.0 {
+        if !levels.entry_price.is_finite() || levels.entry_price <= 0.0 {
             return None;
         }
 
@@ -537,6 +679,22 @@ impl PaperTrader {
             if st.paused_opening {
                 return None;
             }
+            let now = Utc::now();
+            let now_ts = now.timestamp();
+            let today_utc = now.format("%Y-%m-%d").to_string();
+
+            // Guard 1: Daily loss circuit breaker
+            let (daily_blocked, _) = st.check_daily_loss_breaker(&self.config, &today_utc);
+            if daily_blocked {
+                let _ = self.save_state_sync(&st);
+                return None;
+            }
+
+            // Guard 2: Per-symbol post-SL cooldown
+            if st.symbol_cooldown_remaining_secs(symbol, now_ts).is_some() {
+                return None;
+            }
+
             let active_strat = st.effective_strategy(&self.config);
             let prof = active_strat.trade_profile();
             let eff_min_stars = st.effective_min_stars(&self.config);
@@ -551,12 +709,33 @@ impl PaperTrader {
                 return None;
             }
 
+            // Guard 3: Same-side exposure cap
+            if self.config.paper_max_same_side_positions > 0 {
+                let same_side_limit = self.config.paper_max_same_side_positions.min(eff_max_pos);
+                let same_side = st.open_positions.iter().filter(|p| p.side == side).count();
+                if same_side >= same_side_limit {
+                    return None;
+                }
+            }
+
             let eff_pos_pct = st.effective_position_pct(&self.config);
             let eff_leverage = st.effective_leverage(&self.config);
+            let eff_risk_pct = st.effective_risk_per_trade_pct(&self.config);
 
             let equity = st.total_equity();
-            let desired_margin = equity * (eff_pos_pct / 100.0);
+            let desired_margin_cap = equity * (eff_pos_pct / 100.0);
             let fee_rate = self.config.paper_taker_fee_pct / 100.0;
+            let sl_frac = ((levels.entry_price - levels.sl).abs() / levels.entry_price)
+                .max(levels.risk_pct / 100.0);
+            let desired_margin = if eff_risk_pct > 0.0 && sl_frac > 0.0 {
+                let max_risk_usdt = equity * (eff_risk_pct / 100.0);
+                let risk_target_notional = max_risk_usdt / (sl_frac + 2.0 * fee_rate);
+                let risk_target_margin = risk_target_notional / eff_leverage;
+                desired_margin_cap.min(risk_target_margin)
+            } else {
+                desired_margin_cap
+            };
+
             // Ensure free_balance covers margin + entry_fee
             let max_affordable_margin =
                 st.free_balance / (1.0 + eff_leverage * fee_rate);
@@ -569,6 +748,7 @@ impl PaperTrader {
             let notional = margin * eff_leverage;
             let qty = notional / levels.entry_price;
             let entry_fee = notional * fee_rate;
+            let est_sl_loss_usdt = notional * (sl_frac + 2.0 * fee_rate);
 
             st.free_balance -= margin + entry_fee;
             st.realized_pnl -= entry_fee;
@@ -601,10 +781,12 @@ impl PaperTrader {
                 remaining_fraction: 1.0,
                 tp1_hit: false,
                 tp2_hit: false,
+                be_locked: false,
                 realized_pnl_trade: -entry_fee,
                 fees_paid_trade: entry_fee,
                 last_price: levels.entry_price,
-                opened_at: Utc::now().to_rfc3339(),
+                last_price_received_at: None,
+                opened_at: now.to_rfc3339(),
             };
 
             st.open_positions.push(pos.clone());
@@ -639,8 +821,8 @@ impl PaperTrader {
                     timeframe
                 ),
                 format!(
-                    "💰 Margin: ${:.2} ({:.0}x | มูลค่าสัญญา ${:.2})",
-                    margin, eff_leverage, notional
+                    "💰 Margin: ${:.2} ({:.0}x | มูลค่า ${:.2} | เสี่ยงสูงสุด ~${:.2})",
+                    margin, eff_leverage, notional, est_sl_loss_usdt
                 ),
                 format!("🎯 ราคาเข้า (Entry): ${}", format_price(levels.entry_price)),
                 format!(
@@ -693,7 +875,7 @@ impl PaperTrader {
 
     /// Updates open positions for a single symbol on every real-time price tick.
     pub async fn on_price_tick(&self, symbol: &str, price: f64) {
-        if !self.config.paper_trading_enabled || price <= 0.0 {
+        if !self.config.paper_trading_enabled || !price.is_finite() || price <= 0.0 {
             return;
         }
         let mut map = HashMap::with_capacity(1);
@@ -701,7 +883,7 @@ impl PaperTrader {
         self.update_prices(&map).await;
     }
 
-    /// Evaluates per-strategy partial TP1 (+BE), TP2 (+Trail to TP1), TP3, and SL across open positions.
+    /// Evaluates per-strategy partial TP1 (+Soft-Lock -> mid-way BE), TP2 (+Trail to TP1), TP3, and SL across open positions.
     pub async fn update_prices(&self, prices: &HashMap<String, f64>) {
         if !self.config.paper_trading_enabled || prices.is_empty() {
             return;
@@ -713,6 +895,9 @@ impl PaperTrader {
                 return;
             }
 
+            let received_at = Utc::now();
+            let now_ts = received_at.timestamp();
+            let today_utc = received_at.format("%Y-%m-%d").to_string();
             let fee_rate = self.config.paper_taker_fee_pct / 100.0;
             let mut events = Vec::new();
             let mut state_changed = false;
@@ -724,12 +909,13 @@ impl PaperTrader {
                     idx += 1;
                     continue;
                 };
-                if price <= 0.0 {
+                if !price.is_finite() || price <= 0.0 {
                     idx += 1;
                     continue;
                 }
 
                 st.open_positions[idx].last_price = price;
+                st.open_positions[idx].last_price_received_at = Some(received_at);
                 let mut pos = st.open_positions[idx].clone();
                 let (tp1_pct, tp2_pct, tp3_pct) = pos.tp_close_splits();
                 let pos_strat = TradingStrategy::from_str_lossy(&pos.strategy).unwrap_or_default();
@@ -788,6 +974,18 @@ impl PaperTrader {
                         "STOP_LOSS"
                     };
 
+                    let mut cooldown_note: Option<String> = None;
+                    if close_reason == "STOP_LOSS" && self.config.paper_sl_cooldown_mins > 0 {
+                        let (cd_mins, losses_24h) =
+                            st.record_symbol_stop_loss(&pos.symbol, now_ts, &self.config);
+                        cooldown_note = Some(format!(
+                            "⏳ พักเหรียญ {} {} ชม. (โดน SL {} ครั้งใน 24 ชม. — กันเข้าซ้ำ)",
+                            pos.symbol,
+                            cd_mins / 60,
+                            losses_24h
+                        ));
+                    }
+
                     let pct_closed = (close_qty / pos.initial_qty) * 100.0;
                     self.append_csv_row(
                         pos.id,
@@ -806,11 +1004,17 @@ impl PaperTrader {
                     let icon = if pos.realized_pnl_trade >= 0.0 { "✅" } else { "🛑" };
                     let label = match close_reason {
                         "TRAILING_SL_TP1" => "Trailing SL @ TP1 (ล็อกกำไรสำเร็จ)",
-                        "BREAKEVEN_SL" => "Breakeven SL (กันทุนหลังชน TP1)",
+                        "BREAKEVEN_SL" => {
+                            if pos.is_breakeven_or_better() {
+                                "Breakeven SL (กันทุนหลังชน TP1)"
+                            } else {
+                                "Soft-Lock SL (ลดเสี่ยงหลังชน TP1 — ยังกำไรสุทธิ)"
+                            }
+                        }
                         _ => "Stop Loss (ตัดขาดทุนตามแผน)",
                     };
                     let title = format!("{} [PAPER] ปิดไม้ #{} {} — {}", icon, pos.id, pos.symbol, label);
-                    let lines_th = vec![
+                    let mut lines_th = vec![
                         format!(
                             "📌 สถานะ: {} ({}) | 🎯 {}",
                             pos.side.as_str(),
@@ -835,6 +1039,9 @@ impl PaperTrader {
                             st.max_drawdown_pct
                         ),
                     ];
+                    if let Some(cd_line) = cooldown_note {
+                        lines_th.push(cd_line);
+                    }
                     events.push(TradeEventNotification {
                         title,
                         symbol: pos.symbol.clone(),
@@ -842,11 +1049,31 @@ impl PaperTrader {
                         discord_color: if pos.realized_pnl_trade >= 0.0 { 0x00E676 } else { 0xFF5252 },
                     });
 
+                    let (_, just_tripped) = st.check_daily_loss_breaker(&self.config, &today_utc);
+                    if just_tripped {
+                        let daily_pct = st.daily_pnl_pct(&today_utc);
+                        events.push(TradeEventNotification {
+                            title: format!(
+                                "🛑 [PAPER] เบรกพอร์ตรายวันทำงาน ({:+.2}%)",
+                                daily_pct
+                            ),
+                            symbol: pos.symbol.clone(),
+                            lines_th: vec![
+                                format!(
+                                    "⚠️ ขาดทุนวันนี้ ({}) ถึงเกณฑ์จำกัด -{:.1}% แล้ว (Equity ${:.2})",
+                                    today_utc, self.config.paper_daily_loss_limit_pct, eq_after
+                                ),
+                                "⏸️ ระบบหยุดเปิดไม้ใหม่อัตโนมัติจนกว่าจะขึ้นวันใหม่ (UTC) หรือกด /resume เพื่อเปิดรับไม้ต่อ".to_string(),
+                            ],
+                            discord_color: 0xFF5252,
+                        });
+                    }
+
                     state_changed = true;
                     continue;
                 }
 
-                // 2. Check TP1 (tp1_pct% + move SL to Breakeven)
+                // 2. Check TP1 (tp1_pct% + Soft-Lock SL or immediate BE)
                 let tp1_hit_now = !pos.tp1_hit
                     && match pos.side {
                         PaperSide::Long => price >= pos.tp1,
@@ -873,11 +1100,34 @@ impl PaperTrader {
                     pos.realized_pnl_trade += net_step;
                     pos.fees_paid_trade += exit_fee;
 
-                    // Move SL to Breakeven (including entry+exit fee buffer)
+                    let initial_risk = (pos.entry_price - pos.initial_sl).abs();
+                    let tp1_dist = (pos.tp1 - pos.entry_price).abs();
+                    let remain_frac = (1.0 - frac).max(0.1);
+                    let max_safe_cushion =
+                        ((frac * tp1_dist * 0.45) / remain_frac).min(initial_risk * 0.40);
+                    let fee_cushion = pos.entry_price * fee_rate * 2.5;
+                    let net_cushion = (max_safe_cushion - fee_cushion).max(0.0);
                     let be_buffer = fee_rate * 2.2;
-                    pos.current_sl = match pos.side {
-                        PaperSide::Long => pos.entry_price * (1.0 + be_buffer),
-                        PaperSide::Short => pos.entry_price * (1.0 - be_buffer),
+                    let sl_msg = if net_cushion > 0.0 {
+                        pos.current_sl = match pos.side {
+                            PaperSide::Long => (pos.entry_price - net_cushion).max(pos.initial_sl),
+                            PaperSide::Short => (pos.entry_price + net_cushion).min(pos.initial_sl),
+                        };
+                        pos.be_locked = false;
+                        format!(
+                            "🛡️ เลื่อน SL แบบ Soft-Lock ลดความเสี่ยง -> ${} (จะกันทุน BE เมื่อผ่านครึ่งทางไป TP2)",
+                            format_price(pos.current_sl)
+                        )
+                    } else {
+                        pos.current_sl = match pos.side {
+                            PaperSide::Long => pos.entry_price * (1.0 + be_buffer),
+                            PaperSide::Short => pos.entry_price * (1.0 - be_buffer),
+                        };
+                        pos.be_locked = true;
+                        format!(
+                            "🛡️ เลื่อน SL กันทุน (Breakeven) อัตโนมัติ -> ${}",
+                            format_price(pos.current_sl)
+                        )
                     };
 
                     st.free_balance += margin_released + net_step;
@@ -888,6 +1138,11 @@ impl PaperTrader {
                     let eq_after = st.total_equity();
                     let free_after = st.free_balance;
 
+                    let csv_note = if pos.be_locked {
+                        format!("Closed {:.0}% & Moved SL to Breakeven", tp1_pct)
+                    } else {
+                        format!("Closed {:.0}% & Moved SL to Soft-Lock", tp1_pct)
+                    };
                     self.append_csv_row(
                         pos.id,
                         "TP1_PARTIAL",
@@ -899,7 +1154,7 @@ impl PaperTrader {
                         net_step,
                         free_after,
                         eq_after,
-                        &format!("Closed {:.0}% & Moved SL to Breakeven", tp1_pct),
+                        &csv_note,
                     );
 
                     events.push(TradeEventNotification {
@@ -913,10 +1168,7 @@ impl PaperTrader {
                                 net_step,
                                 pos_strat.short_tag()
                             ),
-                            format!(
-                                "🛡️ เลื่อน SL กันทุน (Breakeven) อัตโนมัติ -> ${}",
-                                format_price(pos.current_sl)
-                            ),
+                            sl_msg,
                             format!(
                                 "💼 เหลือถือรันต่อ {:.0}% ลุ้น TP2 (${}) / TP3 (${}) | Equity ${:.2}",
                                 remain_after_tp1,
@@ -928,6 +1180,31 @@ impl PaperTrader {
                         discord_color: 0x00E676,
                     });
                     state_changed = true;
+                }
+
+                // 2b. Mid-way between TP1 and TP2 -> lock true Breakeven SL (no CSV row emitted)
+                if pos.tp1_hit && !pos.tp2_hit && !pos.be_locked {
+                    let mid_tp1_tp2 = (pos.tp1 + pos.tp2) * 0.5;
+                    let mid_hit = match pos.side {
+                        PaperSide::Long => price >= mid_tp1_tp2,
+                        PaperSide::Short => price <= mid_tp1_tp2,
+                    };
+                    if mid_hit {
+                        let be_buffer = fee_rate * 2.2;
+                        pos.be_locked = true;
+                        pos.current_sl = match pos.side {
+                            PaperSide::Long => pos.entry_price * (1.0 + be_buffer),
+                            PaperSide::Short => pos.entry_price * (1.0 - be_buffer),
+                        };
+                        st.open_positions[idx] = pos.clone();
+                        state_changed = true;
+                        info!(
+                            "🔒 [PAPER] #{} {} ผ่านครึ่งทางไป TP2 -> เลื่อน SL กันทุน BE ที่ ${}",
+                            pos.id,
+                            pos.symbol,
+                            format_price(pos.current_sl)
+                        );
+                    }
                 }
 
                 // 3. Check TP2 (tp2_pct% + trail SL to TP1)
@@ -951,6 +1228,7 @@ impl PaperTrader {
                     let net_step = gross - exit_fee;
 
                     pos.tp2_hit = true;
+                    pos.be_locked = true;
                     pos.remaining_qty = (pos.remaining_qty - close_qty).max(0.0);
                     pos.remaining_margin = (pos.remaining_margin - margin_released).max(0.0);
                     pos.remaining_fraction = (pos.remaining_fraction - frac).max(0.0);
@@ -1274,18 +1552,40 @@ impl PaperTrader {
         let eff_pct = st.effective_position_pct(&self.config);
         let eff_max = st.effective_max_open_positions(&self.config);
         let eff_stars = st.effective_min_stars(&self.config);
+        let eff_risk = st.effective_risk_per_trade_pct(&self.config);
+        let risk_label = if eff_risk > 0.0 {
+            format!("Risk <= {:.1}%", eff_risk)
+        } else {
+            "Fixed Size%".to_string()
+        };
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+        let today_utc = now.format("%Y-%m-%d").to_string();
+        let daily_pct = st.daily_pnl_pct(&today_utc);
+        let cooldown_cnt = st.active_symbol_cooldown_count(now_ts);
+        let breaker_tag = if st.is_daily_loss_paused(&today_utc) {
+            " | 🛑 เบรกขาดทุนรายวันทำงาน"
+        } else {
+            ""
+        };
+        let cd_tag = if cooldown_cnt > 0 {
+            format!(" | ⏳ พัก SL {} เหรียญ", cooldown_cnt)
+        } else {
+            String::new()
+        };
 
         info!("==============================================================");
         info!("💼 สรุปพอร์ตจำลองการเทรด (Paper Trading Portfolio)");
         info!(
-            "• Equity รวม: ${:.2} ({:+.2}%) | ทุนเริ่มต้น: ${:.2}",
-            eq, net_pct, st.initial_balance
+            "• Equity รวม: ${:.2} ({:+.2}%) | วันนี้: {:+.2}% | ทุนเริ่มต้น: ${:.2}{}{}",
+            eq, net_pct, daily_pct, st.initial_balance, breaker_tag, cd_tag
         );
         info!(
-            "• กลยุทธ์: {} | ตั้งค่าไม้: {:.0}x | ไม้ละ {:.0}% | Max {} ไม้ | >= {} ดาว{}",
+            "• กลยุทธ์: {} | ตั้งค่าไม้: {:.0}x | ไม้ละ {:.0}% ({}) | Max {} ไม้ | >= {} ดาว{}",
             eff_strat.title_th(),
             eff_lev,
             eff_pct,
+            risk_label,
             eff_max,
             eff_stars,
             if st.has_custom_settings() { " [ปรับผ่าน Telegram]" } else { "" }
@@ -1319,7 +1619,11 @@ impl PaperTrader {
                 let stage = if p.tp2_hit {
                     format!("ผ่าน TP1+TP2 (ถือ {:.0}%)", remain_pct)
                 } else if p.tp1_hit {
-                    format!("ผ่าน TP1+กันทุน (ถือ {:.0}%)", remain_pct)
+                    if p.is_breakeven_or_better() {
+                        format!("ผ่าน TP1+กันทุน BE (ถือ {:.0}%)", remain_pct)
+                    } else {
+                        format!("ผ่าน TP1+ลดเสี่ยง (ถือ {:.0}%)", remain_pct)
+                    }
                 } else {
                     "รอ TP1 (ถือ 100%)".to_string()
                 };
@@ -1360,6 +1664,13 @@ mod tests {
         cfg.paper_max_open_positions = 5;
         cfg.paper_min_stars = 2;
         cfg.paper_taker_fee_pct = 0.05;
+        cfg.paper_trade_funding_signals = false;
+        cfg.paper_risk_per_trade_pct = 1.5;
+        cfg.paper_sl_cooldown_mins = 240;
+        cfg.paper_sl_repeat_cooldown_mins = 720;
+        cfg.paper_max_same_side_positions = 3;
+        cfg.paper_daily_loss_limit_pct = 5.0;
+        cfg.btc_trend_filter_enabled = true;
         cfg.paper_notify_webhooks = false;
         cfg.paper_state_file = format!("/tmp/scanner_f_test_{}_{}.json", tag, nanos);
         cfg.paper_trades_csv = format!("/tmp/scanner_f_test_{}_{}.csv", tag, nanos);
@@ -1398,15 +1709,26 @@ mod tests {
             .unwrap();
         assert_eq!(id, 1);
 
-        // TP1 hit at 102.0 -> closes 40%, moves SL to breakeven (>100.0)
+        // TP1 hit at 102.0 -> Balanced closes 50%, moves SL to Soft-Lock (< 100.0 but > 98.0)
         pt.on_price_tick("BTCUSDT", 102.0).await;
         {
             let st = pt.state.lock().await;
             assert_eq!(st.open_positions.len(), 1);
             assert!(st.open_positions[0].tp1_hit);
+            assert!(st.open_positions[0].last_price_received_at.is_some());
             assert!(!st.open_positions[0].tp2_hit);
+            assert!(!st.open_positions[0].be_locked);
+            assert!(st.open_positions[0].current_sl > 98.0);
+            assert!(st.open_positions[0].current_sl < 100.0);
+            assert!((st.open_positions[0].remaining_fraction - 0.5).abs() < 1e-6);
+        }
+
+        // Mid-way to TP2 at 103.0 -> locks true Breakeven SL (> 100.0)
+        pt.on_price_tick("BTCUSDT", 103.0).await;
+        {
+            let st = pt.state.lock().await;
+            assert!(st.open_positions[0].be_locked);
             assert!(st.open_positions[0].current_sl > 100.0);
-            assert!((st.open_positions[0].remaining_fraction - 0.6).abs() < 1e-6);
         }
 
         // TP2 hit at 104.0 -> closes 30%, trails SL to TP1 (102.0)
@@ -1415,18 +1737,18 @@ mod tests {
             let st = pt.state.lock().await;
             assert!(st.open_positions[0].tp2_hit);
             assert!((st.open_positions[0].current_sl - 102.0).abs() < 1e-6);
-            assert!((st.open_positions[0].remaining_fraction - 0.3).abs() < 1e-6);
+            assert!((st.open_positions[0].remaining_fraction - 0.2).abs() < 1e-6);
         }
 
-        // TP3 hit at 106.0 -> closes final 30%
+        // TP3 hit at 106.0 -> closes final 20%
         pt.on_price_tick("BTCUSDT", 106.0).await;
         {
             let st = pt.state.lock().await;
             assert_eq!(st.open_positions.len(), 0);
             assert_eq!(st.total_closed, 1);
             assert_eq!(st.win_count, 1);
-            assert!(st.realized_pnl > 30.0);
-            assert!(st.free_balance > 1030.0);
+            assert!(st.realized_pnl > 20.0);
+            assert!(st.free_balance > 1020.0);
         }
 
         let _ = fs::remove_file(&cfg.paper_state_file);
@@ -1463,8 +1785,10 @@ mod tests {
         .await
         .unwrap();
 
-        // Short hits TP1 at 98.0
+        // Short hits TP1 at 98.0 -> Soft-Lock SL (> 100.0)
         pt.on_price_tick("ETHUSDT", 98.0).await;
+        // Advances halfway toward TP2 (97.0) -> locks BE (~99.89)
+        pt.on_price_tick("ETHUSDT", 97.0).await;
         // Price bounces back up past breakeven SL (~99.89)
         pt.on_price_tick("ETHUSDT", 99.95).await;
 
@@ -1532,7 +1856,7 @@ mod tests {
         prices.insert("SOLUSDT".to_string(), 101.0);
         let closed = pt.close_position_by_id(tid, Some(&prices)).await.unwrap();
         assert_eq!(closed.0, "SOLUSDT");
-        assert!(closed.1 > 8.0);
+        assert!(closed.1 > 5.0);
         assert_eq!(pt.recent_csv_events(5).len(), 2);
 
         pt.reset_portfolio_async().await.unwrap();
@@ -1563,15 +1887,16 @@ mod tests {
             tp3_pct: 6.0,
         };
 
-        // Override max=1, size=20%, lev=20x, min_stars=3
+        // Override max=1, size=20%, lev=20x, min_stars=3, risk=0 (fixed margin mode)
         let st_custom = pt
-            .update_runtime_settings(Some(1), Some(20.0), Some(20.0), Some(3))
+            .update_runtime_settings(Some(1), Some(20.0), Some(20.0), Some(3), Some(0.0))
             .await;
         assert!(st_custom.has_custom_settings());
         assert_eq!(st_custom.effective_max_open_positions(&cfg), 1);
         assert!((st_custom.effective_position_pct(&cfg) - 20.0).abs() < 1e-6);
         assert!((st_custom.effective_leverage(&cfg) - 20.0).abs() < 1e-6);
         assert_eq!(st_custom.effective_min_stars(&cfg), 3);
+        assert!((st_custom.effective_risk_per_trade_pct(&cfg) - 0.0).abs() < 1e-6);
 
         // 2-star signal blocked when min_stars=3
         assert!(pt
@@ -1586,7 +1911,7 @@ mod tests {
             .await
             .is_none());
 
-        // 3-star signal opens using custom 20% ($200 margin) & 20x leverage
+        // 3-star signal opens using custom 20% ($200 margin) & 20x leverage when risk=0
         let tid1 = pt
             .try_open_position(
                 "BTCUSDT",
@@ -1624,12 +1949,14 @@ mod tests {
         assert!(st_reset.has_custom_settings());
         assert_eq!(st_reset.effective_max_open_positions(&cfg), 1);
         assert!((st_reset.effective_leverage(&cfg) - 20.0).abs() < 1e-6);
+        assert!((st_reset.effective_risk_per_trade_pct(&cfg) - 0.0).abs() < 1e-6);
 
         // Re-loading from disk preserves overrides
         let pt_reloaded = PaperTrader::new(cfg.clone(), AlertNotifier::new(cfg.clone()));
         let snap_reloaded = pt_reloaded.get_state_snapshot().await;
         assert_eq!(snap_reloaded.effective_max_open_positions(&cfg), 1);
         assert!((snap_reloaded.effective_position_pct(&cfg) - 20.0).abs() < 1e-6);
+        assert!((snap_reloaded.effective_risk_per_trade_pct(&cfg) - 0.0).abs() < 1e-6);
 
         // Clearing overrides returns to .env defaults
         let st_default = pt_reloaded.clear_runtime_settings().await;
@@ -1638,6 +1965,7 @@ mod tests {
         assert!((st_default.effective_position_pct(&cfg) - 10.0).abs() < 1e-6);
         assert!((st_default.effective_leverage(&cfg) - 10.0).abs() < 1e-6);
         assert_eq!(st_default.effective_min_stars(&cfg), 2);
+        assert!((st_default.effective_risk_per_trade_pct(&cfg) - 1.5).abs() < 1e-6);
 
         let _ = fs::remove_file(&cfg.paper_state_file);
         let _ = fs::remove_file(&cfg.paper_trades_csv);
@@ -1650,7 +1978,7 @@ mod tests {
         let pt = PaperTrader::new(cfg.clone(), notifier);
 
         // Customize Lev/Size/Max first and switch to TrendFollow -> Min Stars becomes 3 while Lev/Size/Max preserved
-        pt.update_runtime_settings(Some(8), Some(20.0), Some(15.0), None)
+        pt.update_runtime_settings(Some(8), Some(20.0), Some(15.0), None, None)
             .await;
         let st_trend = pt.set_strategy(TradingStrategy::TrendFollow).await;
         assert_eq!(st_trend.effective_strategy(&cfg), TradingStrategy::TrendFollow);
@@ -1661,7 +1989,7 @@ mod tests {
 
         // Manual star override should still work after selecting a strategy
         let st_manual_stars = pt
-            .update_runtime_settings(None, None, None, Some(2))
+            .update_runtime_settings(None, None, None, Some(2), None)
             .await;
         assert_eq!(st_manual_stars.effective_min_stars(&cfg), 2);
 
@@ -1672,7 +2000,7 @@ mod tests {
         assert_eq!(st_scalp.effective_max_open_positions(&cfg), 8);
         assert!((st_scalp.effective_leverage(&cfg) - 15.0).abs() < 1e-6);
 
-        // Switch back to TrendFollow and open a 3-star position (25% / 35% / 40% splits)
+        // Switch back to TrendFollow and open a 3-star position (35% / 35% / 30% splits)
         pt.set_strategy(TradingStrategy::TrendFollow).await;
         let levels = MtfTradeLevels {
             entry_price: 100.0,
@@ -1711,18 +2039,18 @@ mod tests {
             .unwrap();
         assert_eq!(tid_trend, 1);
 
-        // Switch live to ScalpQuick WHILE BTCUSDT position is open; BTCUSDT must retain 25/35/40 splits
+        // Switch live to ScalpQuick WHILE BTCUSDT position is open; BTCUSDT must retain 35/35/30 splits
         pt.set_strategy(TradingStrategy::ScalpQuick).await;
         pt.on_price_tick("BTCUSDT", 102.0).await;
         {
             let snap = pt.get_state_snapshot().await;
             assert_eq!(snap.open_positions[0].strategy, "TREND_FOLLOW");
-            assert!((snap.open_positions[0].remaining_fraction - 0.75).abs() < 1e-6);
+            assert!((snap.open_positions[0].remaining_fraction - 0.65).abs() < 1e-6);
         }
         pt.on_price_tick("BTCUSDT", 104.0).await;
         {
             let snap = pt.get_state_snapshot().await;
-            assert!((snap.open_positions[0].remaining_fraction - 0.40).abs() < 1e-6);
+            assert!((snap.open_positions[0].remaining_fraction - 0.30).abs() < 1e-6);
         }
         pt.on_price_tick("BTCUSDT", 106.0).await;
 
@@ -1782,7 +2110,7 @@ mod tests {
         assert!(st_reset.strategy_stats.is_empty());
         assert_eq!(st_reset.effective_strategy(&cfg), TradingStrategy::ScalpQuick);
 
-        // Legacy JSON without custom_strategy/strategy_stats/position splits deserializes safely
+        // Legacy JSON without custom_strategy/strategy_stats/position splits/timestamps/be_locked deserializes safely
         let legacy_json = r#"{
             "initial_balance": 1000.0,
             "free_balance": 900.0,
@@ -1824,7 +2152,382 @@ mod tests {
         let legacy_state: PaperPortfolioState = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy_state.effective_strategy(&cfg), TradingStrategy::Balanced);
         assert_eq!(legacy_state.open_positions[0].strategy, "BALANCED");
+        assert!(legacy_state.open_positions[0].last_price_received_at.is_none());
+        assert!(!legacy_state.open_positions[0].be_locked);
         assert_eq!(legacy_state.open_positions[0].tp_close_splits(), (40.0, 30.0, 30.0));
+
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+    }
+
+    #[tokio::test]
+    async fn test_risk_based_sizing_and_fixed_fallback() {
+        let cfg = test_config("risk_sizing");
+        let notifier = AlertNotifier::new(cfg.clone());
+        let pt = PaperTrader::new(cfg.clone(), notifier);
+
+        // Wide SL (3.5%): risk 1.5% of $1000 ($15) => notional = 15 / 0.036 = 416.67 => margin = 41.67 (< 100 cap)
+        let wide_sl = MtfTradeLevels {
+            entry_price: 100.0,
+            entry_band: 99.5,
+            sl: 96.5,
+            tp1: 104.9,
+            tp2: 108.4,
+            tp3: 113.3,
+            risk_pct: 3.5,
+            tp1_pct: 4.9,
+            tp2_pct: 8.4,
+            tp3_pct: 13.3,
+        };
+        pt.try_open_position(
+            "AAAUSDT",
+            SignalDirection::Bullish,
+            SignalCategory::EmaBullishCross,
+            "15m+5m+1h",
+            3,
+            &wide_sl,
+        )
+        .await
+        .unwrap();
+
+        // Stop out at SL: loss must be capped around ~$15 (1.5% of equity) instead of ~$36!
+        pt.on_price_tick("AAAUSDT", 96.5).await;
+        {
+            let st = pt.state.lock().await;
+            let eq = st.total_equity();
+            assert!(eq > 983.0 && eq < 987.0, "expected eq ~985, got {}", eq);
+        }
+
+        // Tight SL (0.8%): risk-target margin > 10% cap -> capped by Size% (~10% of equity)
+        let tight_sl = MtfTradeLevels {
+            entry_price: 100.0,
+            entry_band: 99.5,
+            sl: 99.2,
+            tp1: 101.2,
+            tp2: 102.0,
+            tp3: 103.0,
+            risk_pct: 0.8,
+            tp1_pct: 1.2,
+            tp2_pct: 2.0,
+            tp3_pct: 3.0,
+        };
+        pt.try_open_position(
+            "BBBUSDT",
+            SignalDirection::Bullish,
+            SignalCategory::EmaBullishCross,
+            "15m+5m+1h",
+            3,
+            &tight_sl,
+        )
+        .await
+        .unwrap();
+        {
+            let st = pt.state.lock().await;
+            let expected_cap = st.total_equity() * 0.10;
+            assert!((st.open_positions[0].initial_margin - expected_cap).abs() < 2.0);
+        }
+
+        // Disable risk sizing via 0.0 -> falls back to full Size% even on wide SL
+        pt.update_runtime_settings(None, None, None, None, Some(0.0))
+            .await;
+        pt.try_open_position(
+            "CCCUSDT",
+            SignalDirection::Bullish,
+            SignalCategory::EmaBullishCross,
+            "15m+5m+1h",
+            3,
+            &wide_sl,
+        )
+        .await
+        .unwrap();
+        {
+            let st = pt.state.lock().await;
+            assert_eq!(st.open_positions.len(), 2);
+            assert!(st.open_positions[1].initial_margin > 90.0);
+        }
+
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+    }
+
+    #[tokio::test]
+    async fn test_funding_auto_trade_blocked_by_default() {
+        let mut cfg = test_config("funding_guard");
+        let notifier = AlertNotifier::new(cfg.clone());
+        let pt = PaperTrader::new(cfg.clone(), notifier.clone());
+
+        let levels = MtfTradeLevels {
+            entry_price: 100.0,
+            entry_band: 99.5,
+            sl: 98.0,
+            tp1: 102.0,
+            tp2: 104.0,
+            tp3: 106.0,
+            risk_pct: 2.0,
+            tp1_pct: 2.0,
+            tp2_pct: 4.0,
+            tp3_pct: 6.0,
+        };
+
+        assert!(pt
+            .try_open_position(
+                "EVAAUSDT",
+                SignalDirection::Bullish,
+                SignalCategory::FundingRateExtreme,
+                "Funding (5m+15m+1h)",
+                3,
+                &levels,
+            )
+            .await
+            .is_none());
+
+        // When explicitly enabled in config, Funding trades are permitted
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+        cfg.paper_trade_funding_signals = true;
+        let pt_enabled = PaperTrader::new(cfg.clone(), notifier);
+        assert!(pt_enabled
+            .try_open_position(
+                "EVAAUSDT",
+                SignalDirection::Bullish,
+                SignalCategory::FundingRateExtreme,
+                "Funding (5m+15m+1h)",
+                3,
+                &levels,
+            )
+            .await
+            .is_some());
+
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+    }
+
+    #[tokio::test]
+    async fn test_symbol_sl_cooldown_escalation_4h_and_12h() {
+        let cfg = test_config("sl_cd");
+        let notifier = AlertNotifier::new(cfg.clone());
+        let pt = PaperTrader::new(cfg.clone(), notifier);
+
+        let levels = MtfTradeLevels {
+            entry_price: 100.0,
+            entry_band: 99.5,
+            sl: 98.0,
+            tp1: 102.0,
+            tp2: 104.0,
+            tp3: 106.0,
+            risk_pct: 2.0,
+            tp1_pct: 2.0,
+            tp2_pct: 4.0,
+            tp3_pct: 6.0,
+        };
+
+        // 1st SL sets 4h cooldown and blocks immediate re-entry
+        pt.try_open_position(
+            "EVAAUSDT",
+            SignalDirection::Bullish,
+            SignalCategory::PricePump,
+            "15m+5m+1h",
+            3,
+            &levels,
+        )
+        .await
+        .unwrap();
+        pt.on_price_tick("EVAAUSDT", 98.0).await;
+
+        assert!(pt
+            .try_open_position(
+                "EVAAUSDT",
+                SignalDirection::Bullish,
+                SignalCategory::PricePump,
+                "15m+5m+1h",
+                3,
+                &levels,
+            )
+            .await
+            .is_none());
+
+        // 2nd SL within 24h escalates cooldown from 4h to 12h
+        let now_ts = Utc::now().timestamp();
+        {
+            let mut st = pt.state.lock().await;
+            let rem = st.symbol_cooldown_remaining_secs("EVAAUSDT", now_ts).unwrap();
+            assert!(rem > 3 * 3600 && rem <= 4 * 3600);
+            let (mins, count) = st.record_symbol_stop_loss("EVAAUSDT", now_ts, &cfg);
+            assert_eq!(count, 2);
+            assert_eq!(mins, 720);
+            let rem2 = st.symbol_cooldown_remaining_secs("EVAAUSDT", now_ts).unwrap();
+            assert!(rem2 > 11 * 3600 && rem2 <= 12 * 3600);
+        }
+
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+    }
+
+    #[tokio::test]
+    async fn test_same_side_cap_and_daily_loss_breaker_with_resume() {
+        let mut cfg = test_config("breakers");
+        cfg.paper_max_same_side_positions = 2;
+        cfg.paper_daily_loss_limit_pct = 5.0;
+        cfg.paper_risk_per_trade_pct = 0.0; // use fixed 10% margin for deterministic loss magnitude
+        let notifier = AlertNotifier::new(cfg.clone());
+        let pt = PaperTrader::new(cfg.clone(), notifier);
+
+        let levels_long = MtfTradeLevels {
+            entry_price: 100.0,
+            entry_band: 99.5,
+            sl: 94.0,
+            tp1: 106.0,
+            tp2: 112.0,
+            tp3: 118.0,
+            risk_pct: 6.0,
+            tp1_pct: 6.0,
+            tp2_pct: 12.0,
+            tp3_pct: 18.0,
+        };
+        let levels_short = MtfTradeLevels {
+            entry_price: 100.0,
+            entry_band: 100.5,
+            sl: 106.0,
+            tp1: 94.0,
+            tp2: 88.0,
+            tp3: 82.0,
+            risk_pct: 6.0,
+            tp1_pct: 6.0,
+            tp2_pct: 12.0,
+            tp3_pct: 18.0,
+        };
+
+        // 2 LONG positions allowed, 3rd LONG blocked by same-side cap (=2), SHORT still allowed
+        assert!(pt
+            .try_open_position("L1USDT", SignalDirection::Bullish, SignalCategory::PricePump, "15m", 3, &levels_long)
+            .await
+            .is_some());
+        assert!(pt
+            .try_open_position("L2USDT", SignalDirection::Bullish, SignalCategory::PricePump, "15m", 3, &levels_long)
+            .await
+            .is_some());
+        assert!(pt
+            .try_open_position("L3USDT", SignalDirection::Bullish, SignalCategory::PricePump, "15m", 3, &levels_long)
+            .await
+            .is_none());
+        assert!(pt
+            .try_open_position("S1USDT", SignalDirection::Bearish, SignalCategory::PriceDump, "15m", 3, &levels_short)
+            .await
+            .is_some());
+
+        // Stop out L1USDT at -6% (-$61 on $100 margin @ 10x -> -6.1% daily equity drop) -> trips daily breaker
+        pt.on_price_tick("L1USDT", 94.0).await;
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        {
+            let st = pt.state.lock().await;
+            assert!(st.is_daily_loss_paused(&today));
+        }
+
+        // New entries blocked while daily breaker active
+        assert!(pt
+            .try_open_position("NEWUSDT", SignalDirection::Bearish, SignalCategory::PriceDump, "15m", 3, &levels_short)
+            .await
+            .is_none());
+
+        // /resume clears breaker and re-anchors daily start equity so trading can resume
+        pt.set_paused(false).await;
+        {
+            let st = pt.state.lock().await;
+            assert!(!st.is_daily_loss_paused(&today));
+        }
+        assert!(pt
+            .try_open_position("NEWUSDT", SignalDirection::Bearish, SignalCategory::PriceDump, "15m", 3, &levels_short)
+            .await
+            .is_some());
+
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+    }
+
+    #[tokio::test]
+    async fn test_tp1_soft_lock_survives_entry_retest_and_locks_be_midway_to_tp2() {
+        let cfg = test_config("softlock");
+        let notifier = AlertNotifier::new(cfg.clone());
+        let pt = PaperTrader::new(cfg.clone(), notifier);
+
+        let levels = MtfTradeLevels {
+            entry_price: 100.0,
+            entry_band: 99.5,
+            sl: 98.0,
+            tp1: 102.0,
+            tp2: 104.0,
+            tp3: 106.0,
+            risk_pct: 2.0,
+            tp1_pct: 2.0,
+            tp2_pct: 4.0,
+            tp3_pct: 6.0,
+        };
+
+        pt.try_open_position(
+            "SOLUSDT",
+            SignalDirection::Bullish,
+            SignalCategory::EmaBullishCross,
+            "15m+5m+1h",
+            3,
+            &levels,
+        )
+        .await
+        .unwrap();
+
+        // Hit TP1 at 102.0 -> Soft-Lock SL sits slightly below 100.0 (e.g. ~99.32)
+        pt.on_price_tick("SOLUSDT", 102.0).await;
+        // Retest back to 99.85 does NOT shake out the trade!
+        pt.on_price_tick("SOLUSDT", 99.85).await;
+        {
+            let st = pt.state.lock().await;
+            assert_eq!(st.open_positions.len(), 1);
+            assert!(st.open_positions[0].tp1_hit);
+            assert!(!st.open_positions[0].be_locked);
+        }
+
+        // Price recovers to 103.0 (halfway between TP1=102 and TP2=104) -> locks true BE (> 100.0)
+        pt.on_price_tick("SOLUSDT", 103.0).await;
+        {
+            let st = pt.state.lock().await;
+            assert_eq!(st.open_positions.len(), 1);
+            assert!(st.open_positions[0].be_locked);
+            assert!(st.open_positions[0].current_sl > 100.0);
+        }
+
+        // Now drop to 100.05 triggers Breakeven SL with net positive PnL
+        pt.on_price_tick("SOLUSDT", 100.05).await;
+        {
+            let st = pt.state.lock().await;
+            assert_eq!(st.open_positions.len(), 0);
+            assert_eq!(st.win_count, 1);
+            assert!(st.realized_pnl > 0.0);
+        }
+
+        // Separate check: if price hits Soft-Lock SL before reaching mid-way, trade STILL closes net positive!
+        let tid2 = pt
+            .try_open_position(
+                "AVAXUSDT",
+                SignalDirection::Bullish,
+                SignalCategory::EmaBullishCross,
+                "15m+5m+1h",
+                3,
+                &levels,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tid2, 2);
+        pt.on_price_tick("AVAXUSDT", 102.0).await;
+        let sl_soft = {
+            let st = pt.state.lock().await;
+            st.open_positions[0].current_sl
+        };
+        pt.on_price_tick("AVAXUSDT", sl_soft).await;
+        {
+            let st = pt.state.lock().await;
+            assert_eq!(st.open_positions.len(), 0);
+            assert_eq!(st.win_count, 2);
+            assert!(st.loss_count == 0);
+        }
 
         let _ = fs::remove_file(&cfg.paper_state_file);
         let _ = fs::remove_file(&cfg.paper_trades_csv);

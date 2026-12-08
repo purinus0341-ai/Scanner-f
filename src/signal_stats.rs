@@ -120,6 +120,23 @@ fn is_partial_or_open(event: &str) -> bool {
     matches!(event, "OPEN" | "TP1_PARTIAL" | "TP2_PARTIAL")
 }
 
+fn canonical_signal_key(raw: &str) -> String {
+    match raw.trim().to_uppercase().as_str() {
+        "PUMP" | "PRICE_PUMP" => "PRICE_PUMP".to_string(),
+        "DUMP" | "PRICE_DUMP" => "PRICE_DUMP".to_string(),
+        "VOL_SPIKE" | "VOLUME_SPIKE" => "VOLUME_SPIKE".to_string(),
+        "RSI_OB" | "RSI_OVERBOUGHT" => "RSI_OVERBOUGHT".to_string(),
+        "RSI_OS" | "RSI_OVERSOLD" => "RSI_OVERSOLD".to_string(),
+        "EMA_BULL" | "EMA_BULL_CROSS" => "EMA_BULL_CROSS".to_string(),
+        "EMA_BEAR" | "EMA_BEAR_CROSS" => "EMA_BEAR_CROSS".to_string(),
+        "BB_UPPER" | "BB_UPPER_BREAK" => "BB_UPPER_BREAK".to_string(),
+        "BB_LOWER" | "BB_LOWER_BREAK" => "BB_LOWER_BREAK".to_string(),
+        "FUNDING" | "FUNDING_EXTREME" => "FUNDING_EXTREME".to_string(),
+        "" => "UNKNOWN".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn sorted_groups(map: HashMap<String, GroupPerf>) -> Vec<(String, GroupPerf)> {
     let mut v: Vec<(String, GroupPerf)> = map.into_iter().collect();
     v.sort_by(|a, b| {
@@ -198,7 +215,7 @@ pub fn build_signal_stats_from_csv(content: &str) -> SignalStatsReport {
         let or_unknown = |s: &str| if s.is_empty() { "UNKNOWN".to_string() } else { s.to_string() };
 
         report.total.add(pnl);
-        by_signal.entry(or_unknown(&t.signal)).or_default().add(pnl);
+        by_signal.entry(canonical_signal_key(&t.signal)).or_default().add(pnl);
         by_side.entry(or_unknown(&t.side)).or_default().add(pnl);
         by_stars.entry(or_unknown(&t.stars)).or_default().add(pnl);
         by_tf.entry(or_unknown(&t.timeframe)).or_default().add(pnl);
@@ -292,6 +309,24 @@ mod tests {
 
         let pf_total = rep.total.profit_factor().unwrap();
         assert!((pf_total - 19.7 / 71.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_canonical_signal_key_merges_legacy_and_rust_rows() {
+        let lines = vec![
+            HEADER.to_string(),
+            row("2026-12-01T00:00:00+00:00", 1, "OPEN", "AAAUSDT", "SHORT", 3, "DUMP", -0.5),
+            row("2026-12-01T00:15:00+00:00", 1, "TP3_FULL_CLOSE", "AAAUSDT", "SHORT", 3, "DUMP", 40.0),
+            row("2026-12-01T01:00:00+00:00", 2, "OPEN", "BBBUSDT", "SHORT", 3, "PRICE_DUMP", -0.5),
+            row("2026-12-01T01:20:00+00:00", 2, "STOP_LOSS", "BBBUSDT", "SHORT", 3, "PRICE_DUMP", -20.0),
+        ];
+        let rep = build_signal_stats_from_csv(&lines.join("\n"));
+        assert_eq!(rep.by_signal.len(), 1);
+        assert_eq!(rep.by_signal[0].0, "PRICE_DUMP");
+        assert_eq!(rep.by_signal[0].1.trades, 2);
+        assert_eq!(rep.by_signal[0].1.wins, 1);
+        assert_eq!(rep.by_signal[0].1.losses, 1);
+        assert!((rep.by_signal[0].1.net_pnl - 19.0).abs() < 1e-6);
     }
 
     #[test]

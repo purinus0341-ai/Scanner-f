@@ -345,32 +345,29 @@ pub fn evaluate_mtf_confluence(
             if state_15m.trend == SignalDirection::Bullish {
                 score += 1;
                 reasons.push("15m โมเมนตัมขาขึ้นหนุน".to_string());
-            } else if is_reversal && state_15m.rsi <= (rsi_os + 5.0) {
+            } else if is_reversal
+                && state_15m.rsi <= (rsi_os + 3.0)
+                && (state_5m.trend == SignalDirection::Bullish || state_5m.rsi > state_15m.rsi)
+            {
                 score += 1;
                 reasons.push(format!(
-                    "15m เข้าเขต Oversold ร่วมด้วย (RSI {:.1})",
+                    "15m Oversold + 5m เริ่มฟื้นตัว (RSI {:.1})",
                     state_15m.rsi
                 ));
-            } else if state_5m.vol_ratio >= 2.2 && state_15m.rsi >= 48.0 {
-                score += 1;
-                reasons.push(format!("5m วอลุ่มเข้าหนาแน่น ({:.1}x)", state_5m.vol_ratio));
             }
         }
         SignalDirection::Bearish => {
             if state_15m.trend == SignalDirection::Bearish {
                 score += 1;
                 reasons.push("15m โมเมนตัมขาลงกดดัน".to_string());
-            } else if is_reversal && state_15m.rsi >= (rsi_ob - 5.0) {
+            } else if is_reversal
+                && state_15m.rsi >= (rsi_ob - 3.0)
+                && (state_5m.trend == SignalDirection::Bearish || state_5m.rsi < state_15m.rsi)
+            {
                 score += 1;
                 reasons.push(format!(
-                    "15m เข้าเขต Overbought ร่วมด้วย (RSI {:.1})",
+                    "15m Overbought + 5m เริ่มอ่อนแรง (RSI {:.1})",
                     state_15m.rsi
-                ));
-            } else if state_5m.vol_ratio >= 2.2 && state_15m.rsi <= 52.0 {
-                score += 1;
-                reasons.push(format!(
-                    "5m วอลุ่มเทขายหนาแน่น ({:.1}x)",
-                    state_5m.vol_ratio
                 ));
             }
         }
@@ -384,10 +381,15 @@ pub fn evaluate_mtf_confluence(
                 score += 1;
                 aligned_1h = true;
                 reasons.push("ตามเทรนด์ใหญ่ 1h (ขาขึ้น)".to_string());
-            } else if is_reversal && state_1h.rsi <= (rsi_os + 6.0) {
+            } else if is_reversal
+                && state_1h.rsi <= rsi_os
+                && state_5m.trend == SignalDirection::Bullish
+            {
                 score += 1;
-                aligned_1h = true;
-                reasons.push(format!("1h Oversold รอเด้งใหญ่ (RSI {:.1})", state_1h.rsi));
+                reasons.push(format!(
+                    "1h Oversold + 5m ยืนยันเด้ง (RSI {:.1})",
+                    state_1h.rsi
+                ));
             }
         }
         SignalDirection::Bearish => {
@@ -395,11 +397,13 @@ pub fn evaluate_mtf_confluence(
                 score += 1;
                 aligned_1h = true;
                 reasons.push("ตามเทรนด์ใหญ่ 1h (ขาลง)".to_string());
-            } else if is_reversal && state_1h.rsi >= (rsi_ob - 6.0) {
+            } else if is_reversal
+                && state_1h.rsi >= rsi_ob
+                && state_5m.trend == SignalDirection::Bearish
+            {
                 score += 1;
-                aligned_1h = true;
                 reasons.push(format!(
-                    "1h Overbought รอย่อใหญ่ (RSI {:.1})",
+                    "1h Overbought + 5m ยืนยันย่อ (RSI {:.1})",
                     state_1h.rsi
                 ));
             }
@@ -421,6 +425,60 @@ pub fn evaluate_mtf_confluence(
     };
 
     (stars, grade, aligned_1h, reasons)
+}
+
+/// Checks if a non-reversal entry is chasing an overextended move far from 15m EMA21 or into extreme RSI.
+pub fn check_overextended_entry(
+    direction: crate::models::SignalDirection,
+    price: f64,
+    state_15m: &TimeframeState,
+    is_reversal: bool,
+) -> Option<String> {
+    use crate::models::SignalDirection;
+
+    if is_reversal || price <= 0.0 || state_15m.atr <= 0.0 || state_15m.ema21 <= 0.0 {
+        return None;
+    }
+
+    match direction {
+        SignalDirection::Bullish => {
+            let dist = price - state_15m.ema21;
+            let ext_pct = (dist / state_15m.ema21) * 100.0;
+            if dist > 2.5 * state_15m.atr && ext_pct > 2.5 {
+                return Some(format!(
+                    "ราคาห่าง EMA21(15m) +{:.2}% ({:.1}x ATR) — กันไล่ราคา",
+                    ext_pct,
+                    dist / state_15m.atr
+                ));
+            }
+            if state_15m.rsi >= 75.0 {
+                return Some(format!(
+                    "15m RSI สูง {:.1} (>= 75) — กันไล่ซื้อยอด",
+                    state_15m.rsi
+                ));
+            }
+        }
+        SignalDirection::Bearish => {
+            let dist = state_15m.ema21 - price;
+            let ext_pct = (dist / state_15m.ema21) * 100.0;
+            if dist > 2.5 * state_15m.atr && ext_pct > 2.5 {
+                return Some(format!(
+                    "ราคาห่างใต้ EMA21(15m) -{:.2}% ({:.1}x ATR) — กันไล่ทุบ",
+                    ext_pct,
+                    dist / state_15m.atr
+                ));
+            }
+            if state_15m.rsi <= 25.0 {
+                return Some(format!(
+                    "15m RSI ต่ำ {:.1} (<= 25) — กันไล่ชอร์ตก้น",
+                    state_15m.rsi
+                ));
+            }
+        }
+        SignalDirection::Neutral => {}
+    }
+
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -942,10 +1000,86 @@ mod tests {
         )
         .unwrap();
 
-        assert!(scalp.risk_pct <= 2.81);
+        assert!(scalp.risk_pct <= 2.51);
         assert!(trend.risk_pct > scalp.risk_pct);
         assert!(scalp.tp1 < scalp.tp2 && scalp.tp2 < scalp.tp3);
         assert!(trend.tp1 < trend.tp2 && trend.tp2 < trend.tp3);
         assert!(trend.tp3 > scalp.tp3);
+    }
+
+    #[test]
+    fn test_evaluate_mtf_confluence_blocks_fake_volume_and_falling_knife_stars() {
+        use crate::models::SignalDirection;
+
+        let make_state = |trend, rsi, vol_ratio| TimeframeState {
+            trend,
+            rsi,
+            ema9: 100.0,
+            ema21: 100.0,
+            ema50: 100.0,
+            vol_ratio,
+            atr: 1.0,
+            label: "STATE".to_string(),
+        };
+
+        // 1) High 5m volume on a Neutral 15m/1h must NOT award a fake 15m star anymore
+        let s5_vol = make_state(SignalDirection::Bullish, 55.0, 3.0);
+        let s15_neutral = make_state(SignalDirection::Neutral, 50.0, 1.0);
+        let s1h_neutral = make_state(SignalDirection::Neutral, 50.0, 1.0);
+        let (stars, _, aligned_1h, _) =
+            evaluate_mtf_confluence(SignalDirection::Bullish, false, &s5_vol, &s15_neutral, &s1h_neutral, 72.0, 28.0);
+        assert_eq!(stars, 1);
+        assert!(!aligned_1h);
+
+        // 2) Reversal bullish during bearish 5m/15m/1h (falling knife) must NOT get 3⭐ or aligned_1h
+        let s5_falling = make_state(SignalDirection::Bearish, 24.0, 1.5);
+        let s15_falling = make_state(SignalDirection::Bearish, 26.0, 1.5);
+        let s1h_falling = make_state(SignalDirection::Bearish, 27.0, 1.5);
+        let (stars_knife, _, aligned_knife, _) =
+            evaluate_mtf_confluence(SignalDirection::Bullish, true, &s5_falling, &s15_falling, &s1h_falling, 72.0, 28.0);
+        assert_eq!(stars_knife, 1);
+        assert!(!aligned_knife);
+
+        // 3) Reversal bullish when 5m turns Bullish + 15m/1h Oversold gives stars without falsely setting aligned_1h=true
+        let s5_bounce = make_state(SignalDirection::Bullish, 42.0, 1.8);
+        let (stars_bounce, _, aligned_bounce, _) =
+            evaluate_mtf_confluence(SignalDirection::Bullish, true, &s5_bounce, &s15_falling, &s1h_falling, 72.0, 28.0);
+        assert_eq!(stars_bounce, 3);
+        assert!(!aligned_bounce);
+    }
+
+    #[test]
+    fn test_check_overextended_entry() {
+        use crate::models::SignalDirection;
+
+        let s15 = TimeframeState {
+            trend: SignalDirection::Bullish,
+            rsi: 62.0,
+            ema9: 101.0,
+            ema21: 100.0,
+            ema50: 99.0,
+            vol_ratio: 1.5,
+            atr: 0.8,
+            label: "BULL".to_string(),
+        };
+
+        // Reasonable +1.5% above EMA21 -> allowed
+        assert!(check_overextended_entry(SignalDirection::Bullish, 101.5, &s15, false).is_none());
+
+        // +3.0% above EMA21 (> 2.5% AND 3.75x ATR > 2.5x) -> rejected
+        assert!(check_overextended_entry(SignalDirection::Bullish, 103.0, &s15, false).is_some());
+
+        // Reversal ignores anti-chasing filter
+        assert!(check_overextended_entry(SignalDirection::Bullish, 103.0, &s15, true).is_none());
+
+        // Extreme RSI >= 75 -> rejected even near EMA21
+        let mut s15_hot = s15.clone();
+        s15_hot.rsi = 76.0;
+        assert!(check_overextended_entry(SignalDirection::Bullish, 100.5, &s15_hot, false).is_some());
+
+        // Bearish extreme RSI <= 25 -> rejected
+        let mut s15_cold = s15;
+        s15_cold.rsi = 24.0;
+        assert!(check_overextended_entry(SignalDirection::Bearish, 99.5, &s15_cold, false).is_some());
     }
 }

@@ -16,8 +16,8 @@ use crate::binance::{
 use crate::config::ScannerConfig;
 use crate::indicators::{
     analyze_timeframe_state, append_mtf_trade_plan, append_trade_plan, calculate_bollinger_bands,
-    calculate_rsi, calculate_volume_ratio, detect_ema_crossover, evaluate_mtf_confluence,
-    CrossoverType,
+    calculate_rsi, calculate_volume_ratio, check_overextended_entry, detect_ema_crossover,
+    evaluate_mtf_confluence, CrossoverType,
 };
 use crate::models::{
     Candle, ScanSignal, SignalCategory, SignalDirection, Ticker24hr, WsForceOrderEvent,
@@ -355,22 +355,23 @@ impl FuturesScanner {
             format_compact_usd(self.config.min_quote_volume_24h)
         );
 
-        let (symbols, ticker_map) = self.client.fetch_qualified_usdt_perpetuals().await?;
+        let market = self.client.fetch_market_snapshot().await?;
+        let symbols = market.symbols;
         info!(
             "พบเหรียญ USDT-M Perpetual ที่ผ่านเกณฑ์ทั้งหมด {} เหรียญ (สูงสุด {} เหรียญ)",
             symbols.len(),
             self.config.max_symbols
         );
 
-        let price_snapshot: HashMap<String, f64> = ticker_map
-            .iter()
-            .map(|(k, v)| (k.clone(), v.last_price_f64()))
-            .collect();
-        self.paper_trader.update_prices(&price_snapshot).await;
+        self.paper_trader.update_prices(&market.all_prices).await;
 
         {
             let mut t_guard = self.tickers.write().await;
-            *t_guard = ticker_map;
+            *t_guard = market.qualified_tickers;
+        }
+
+        if self.config.btc_trend_filter_enabled {
+            let _ = self.fetch_klines_1h_cached("BTCUSDT").await;
         }
 
         let scan_15m_extra = self.config.kline_interval != "15m";
@@ -478,19 +479,15 @@ impl FuturesScanner {
                 }
                 debug!("กำลังสแกน MTF จาก RAM พร้อมอัปเดต Funding Rate, Open Interest และ 24h Ticker...");
 
-                if let Ok((_, new_tickers)) =
-                    scanner_poller.client.fetch_qualified_usdt_perpetuals().await
-                {
-                    let price_snapshot: HashMap<String, f64> = new_tickers
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.last_price_f64()))
-                        .collect();
-                    scanner_poller.paper_trader.update_prices(&price_snapshot).await;
+                if let Ok(market) = scanner_poller.client.fetch_market_snapshot().await {
+                    scanner_poller.paper_trader.update_prices(&market.all_prices).await;
 
                     let mut t_guard = scanner_poller.tickers.write().await;
-                    for (k, v) in new_tickers {
-                        t_guard.insert(k, v);
-                    }
+                    t_guard.extend(market.qualified_tickers);
+                }
+
+                if scanner_poller.config.btc_trend_filter_enabled {
+                    let _ = scanner_poller.fetch_klines_1h_cached("BTCUSDT").await;
                 }
 
                 scanner_poller
@@ -1031,6 +1028,24 @@ impl FuturesScanner {
             if let (Some(state_5m), Some(state_15m), Some(state_1h)) =
                 (state_5m_opt, state_15m_opt, state_1h_opt)
             {
+                let btc_1h_state = if self.config.btc_trend_filter_enabled
+                    && symbol != "BTCUSDT"
+                    && active_strategy.requires_1h_alignment()
+                {
+                    let guard = self.candles_1h_cache.read().await;
+                    guard.get("BTCUSDT").and_then(|(_, btc_candles)| {
+                        analyze_timeframe_state(
+                            btc_candles,
+                            self.config.rsi_period,
+                            self.config.rsi_overbought,
+                            self.config.rsi_oversold,
+                            self.config.volume_lookback,
+                        )
+                    })
+                } else {
+                    None
+                };
+
                 let mut mtf_filtered = Vec::new();
                 for mut sig in signals {
                     let is_reversal = matches!(
@@ -1039,6 +1054,38 @@ impl FuturesScanner {
                             | SignalCategory::RsiOversold
                             | SignalCategory::FundingRateExtreme
                     );
+                    if !is_reversal {
+                        if let Some(reason) =
+                            check_overextended_entry(sig.direction, sig.price, &state_15m, false)
+                        {
+                            debug!(
+                                "กรองสัญญาณ {} {} ออก: {}",
+                                symbol,
+                                sig.category.as_key(),
+                                reason
+                            );
+                            continue;
+                        }
+                        if let Some(ref btc) = btc_1h_state {
+                            let btc_blocks = (sig.direction == SignalDirection::Bullish
+                                && btc.trend == SignalDirection::Bearish
+                                && btc.rsi <= 45.0)
+                                || (sig.direction == SignalDirection::Bearish
+                                    && btc.trend == SignalDirection::Bullish
+                                    && btc.rsi >= 55.0);
+                            if btc_blocks {
+                                debug!(
+                                    "กรองสัญญาณ {} {} ออก: สวนเทรนด์หลัก BTCUSDT 1h ({:?}, RSI {:.1})",
+                                    symbol,
+                                    sig.category.as_key(),
+                                    btc.trend,
+                                    btc.rsi
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
                     let (stars, grade_str, aligned_1h, reasons) = evaluate_mtf_confluence(
                         sig.direction,
                         is_reversal,
@@ -1103,6 +1150,35 @@ impl FuturesScanner {
                 .fetch_add(signals.len() as u64, Ordering::Relaxed);
         }
         signals
+    }
+
+    async fn maybe_open_funding_paper_position(
+        &self,
+        symbol: &str,
+        direction: SignalDirection,
+        timeframe: &str,
+        stars: u8,
+        levels: &crate::indicators::MtfTradeLevels,
+        details: &mut Vec<(String, String)>,
+    ) -> Option<u64> {
+        if self.config.paper_trade_funding_signals {
+            self.paper_trader
+                .try_open_position(
+                    symbol,
+                    direction,
+                    SignalCategory::FundingRateExtreme,
+                    timeframe,
+                    stars,
+                    levels,
+                )
+                .await
+        } else {
+            details.push((
+                "🧪 พอร์ตจำลอง".to_string(),
+                "แจ้งเตือนดูข้อมูลเท่านั้น (ปิดเปิดไม้อัตโนมัติจาก Funding)".to_string(),
+            ));
+            None
+        }
     }
 
     /// Scans all active symbols for extreme Funding Rates (`/fapi/v1/premiumIndex`).
@@ -1222,16 +1298,15 @@ impl FuturesScanner {
                         &reasons,
                         active_strategy,
                     ) {
-                        self.paper_trader
-                            .try_open_position(
-                                &item.symbol,
-                                direction,
-                                SignalCategory::FundingRateExtreme,
-                                &timeframe_label,
-                                stars,
-                                &levels,
-                            )
-                            .await;
+                        self.maybe_open_funding_paper_position(
+                            &item.symbol,
+                            direction,
+                            &timeframe_label,
+                            stars,
+                            &levels,
+                            &mut details,
+                        )
+                        .await;
                     }
                     mtf_ready = true;
                 }
@@ -1419,6 +1494,13 @@ mod tests {
         cfg.paper_max_open_positions = 5;
         cfg.paper_min_stars = 2;
         cfg.paper_taker_fee_pct = 0.05;
+        cfg.paper_trade_funding_signals = false;
+        cfg.paper_risk_per_trade_pct = 1.5;
+        cfg.paper_sl_cooldown_mins = 240;
+        cfg.paper_sl_repeat_cooldown_mins = 720;
+        cfg.paper_max_same_side_positions = 3;
+        cfg.paper_daily_loss_limit_pct = 5.0;
+        cfg.btc_trend_filter_enabled = true;
         cfg.paper_notify_webhooks = false;
         cfg.paper_telegram_bot_enabled = false;
         cfg.paper_state_file = tmp
@@ -1683,7 +1765,7 @@ mod tests {
         assert_eq!(scanner.metrics.raw_triggers.load(Ordering::Relaxed), 1);
         assert_eq!(scanner.metrics.passed_signals.load(Ordering::Relaxed), 1);
 
-        // Dispatch records cooldown; verify TREND_FOLLOW paper trade opened with 25/35/40 splits
+        // Dispatch records cooldown; verify TREND_FOLLOW paper trade opened with 35/35/30 splits
         scanner
             .notifier
             .dispatch(passed_btc.into_iter().next().unwrap())
@@ -1694,7 +1776,7 @@ mod tests {
         assert_eq!(snap.open_positions[0].strategy, "TREND_FOLLOW");
         assert_eq!(snap.open_positions[0].timeframe, "15m+5m+1h");
         assert_eq!(snap.open_positions[0].stars, 3);
-        assert_eq!(snap.open_positions[0].tp_close_splits(), (25.0, 35.0, 40.0));
+        assert_eq!(snap.open_positions[0].tp_close_splits(), (35.0, 35.0, 30.0));
 
         // 2) Immediate re-evaluation hits cooldown without duplicating signals or paper trades
         let duplicate_btc = scanner
@@ -1901,6 +1983,152 @@ mod tests {
                 .len(),
             1
         );
+
+        let _ = fs::remove_file(&cfg.state_file);
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+    }
+
+    #[tokio::test]
+    async fn test_overextended_entry_rejected_by_scanner() {
+        let cfg = test_scanner_config("overext", TradingStrategy::Breakout);
+        let notifier = AlertNotifier::new(cfg.clone());
+        let pt = PaperTrader::new(cfg.clone(), notifier.clone());
+        let scanner = FuturesScanner::new(cfg.clone(), notifier, pt);
+
+        let candles_5m = build_bullish_steady_candles(60, 300_000);
+        let mut candles_15m = build_bullish_steady_candles(59, 900_000);
+        let last_15m = *candles_15m.last().unwrap();
+        // Huge +5% pump candle in 15m -> far above EMA21 (> 2.5% AND > 2.5x ATR) -> chased entry rejected
+        let mut pump_candle = make_candle(
+            last_15m.open_time + 900_000,
+            last_15m.close,
+            last_15m.close * 1.05,
+            false,
+        );
+        pump_candle.quote_volume = 5_000_000.0;
+        candles_15m.push(pump_candle);
+
+        let candles_1h = build_bullish_steady_candles(60, 3_600_000);
+        let now_ts = Utc::now().timestamp();
+
+        {
+            let mut g5 = scanner.candles.write().await;
+            g5.insert("SOLUSDT".to_string(), candles_5m);
+        }
+        {
+            let mut g1h = scanner.candles_1h_cache.write().await;
+            g1h.insert("SOLUSDT".to_string(), (now_ts, candles_1h));
+        }
+
+        let passed = scanner
+            .evaluate_symbol_candles_for_tf("SOLUSDT", "15m", &candles_15m, false)
+            .await;
+        assert!(passed.is_empty());
+        assert!(scanner
+            .paper_trader
+            .get_state_snapshot()
+            .await
+            .open_positions
+            .is_empty());
+
+        let _ = fs::remove_file(&cfg.state_file);
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+    }
+
+    #[tokio::test]
+    async fn test_btc_bearish_1h_blocks_altcoin_long() {
+        let cfg = test_scanner_config("btc_filter", TradingStrategy::TrendFollow);
+        let notifier = AlertNotifier::new(cfg.clone());
+        let pt = PaperTrader::new(cfg.clone(), notifier.clone());
+        let scanner = FuturesScanner::new(cfg.clone(), notifier, pt);
+
+        let candles_5m = build_bullish_steady_candles(60, 300_000);
+        let candles_15m_cross = build_bullish_ema_cross_candles(900_000);
+        let candles_1h_bull = build_bullish_steady_candles(60, 3_600_000);
+        let candles_1h_bear = build_bearish_steady_candles(60, 3_600_000);
+        let now_ts = Utc::now().timestamp();
+
+        {
+            let mut g5 = scanner.candles.write().await;
+            g5.insert("ETHUSDT".to_string(), candles_5m);
+        }
+        {
+            let mut g1h = scanner.candles_1h_cache.write().await;
+            g1h.insert("ETHUSDT".to_string(), (now_ts, candles_1h_bull.clone()));
+            // BTCUSDT 1h is strongly bearish (RSI ~36.4 <= 45)
+            g1h.insert("BTCUSDT".to_string(), (now_ts, candles_1h_bear));
+        }
+
+        // Altcoin LONG blocked because BTCUSDT 1h is bearish
+        let blocked = scanner
+            .evaluate_symbol_candles_for_tf("ETHUSDT", "15m", &candles_15m_cross, true)
+            .await;
+        assert!(blocked.is_empty());
+        assert!(scanner
+            .paper_trader
+            .get_state_snapshot()
+            .await
+            .open_positions
+            .is_empty());
+
+        // Once BTCUSDT 1h flips bullish, the exact same ETHUSDT setup passes and opens a trade
+        {
+            let mut g1h = scanner.candles_1h_cache.write().await;
+            g1h.insert("BTCUSDT".to_string(), (now_ts, candles_1h_bull));
+        }
+        let passed = scanner
+            .evaluate_symbol_candles_for_tf("ETHUSDT", "15m", &candles_15m_cross, true)
+            .await;
+        assert_eq!(passed.len(), 1);
+        assert_eq!(scanner.paper_trader.get_state_snapshot().await.open_positions.len(), 1);
+
+        let _ = fs::remove_file(&cfg.state_file);
+        let _ = fs::remove_file(&cfg.paper_state_file);
+        let _ = fs::remove_file(&cfg.paper_trades_csv);
+    }
+
+    #[tokio::test]
+    async fn test_funding_signal_blocked_from_auto_paper_trading_by_default() {
+        let cfg = test_scanner_config("funding_scanner", TradingStrategy::Balanced);
+        let notifier = AlertNotifier::new(cfg.clone());
+        let pt = PaperTrader::new(cfg.clone(), notifier.clone());
+        let scanner = FuturesScanner::new(cfg.clone(), notifier, pt);
+
+        let levels = crate::indicators::MtfTradeLevels {
+            entry_price: 100.0,
+            entry_band: 99.5,
+            sl: 98.0,
+            tp1: 102.0,
+            tp2: 104.0,
+            tp3: 106.0,
+            risk_pct: 2.0,
+            tp1_pct: 2.0,
+            tp2_pct: 4.0,
+            tp3_pct: 6.0,
+        };
+        let mut details = Vec::new();
+        let opened = scanner
+            .maybe_open_funding_paper_position(
+                "EVAAUSDT",
+                SignalDirection::Bullish,
+                "Funding (5m+15m+1h)",
+                3,
+                &levels,
+                &mut details,
+            )
+            .await;
+        assert!(opened.is_none());
+        assert!(scanner
+            .paper_trader
+            .get_state_snapshot()
+            .await
+            .open_positions
+            .is_empty());
+        assert!(details
+            .iter()
+            .any(|(k, v)| k.contains("พอร์ตจำลอง") && v.contains("แจ้งเตือนดูข้อมูลเท่านั้น")));
 
         let _ = fs::remove_file(&cfg.state_file);
         let _ = fs::remove_file(&cfg.paper_state_file);

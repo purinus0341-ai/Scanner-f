@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{Local, Utc};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -9,7 +9,9 @@ use tracing::{info, warn};
 use crate::binance::BinanceFuturesClient;
 use crate::config::ScannerConfig;
 use crate::notifier::{format_price, html_escape, AlertNotifier};
-use crate::paper_trader::{CsvTradeRow, PaperPortfolioState, PaperSide, PaperTrader};
+use crate::paper_trader::{
+    CsvTradeRow, PaperPortfolioState, PaperPosition, PaperSide, PaperTrader,
+};
 use crate::signal_stats::{GroupPerf, SignalStatsReport};
 use crate::strategy::TradingStrategy;
 
@@ -240,6 +242,7 @@ impl TelegramBotController {
                             position_pct,
                             leverage,
                             min_stars,
+                            risk_per_trade_pct,
                             strategy,
                         }) => {
                             if let Some(strat) = strategy {
@@ -249,6 +252,7 @@ impl TelegramBotController {
                                 || position_pct.is_some()
                                 || leverage.is_some()
                                 || min_stars.is_some()
+                                || risk_per_trade_pct.is_some()
                             {
                                 self.paper_trader
                                     .update_runtime_settings(
@@ -256,17 +260,25 @@ impl TelegramBotController {
                                         position_pct,
                                         leverage,
                                         min_stars,
+                                        risk_per_trade_pct,
                                     )
                                     .await
                             } else {
                                 self.paper_trader.get_state_snapshot().await
                             };
                             let eff_strat = st.effective_strategy(&self.config);
+                            let eff_risk = st.effective_risk_per_trade_pct(&self.config);
+                            let risk_txt = if eff_risk > 0.0 {
+                                format!("เสี่ยง≤{}%", fmt_num_clean(eff_risk))
+                            } else {
+                                "Size คงที่".to_string()
+                            };
                             let notice = format!(
-                                "✅ บันทึกค่าใหม่แล้ว: {} | Max {} ไม้ | ไม้ละ {}% | {}x | ≥ {}⭐",
+                                "✅ บันทึกค่าใหม่แล้ว: {} | Max {} ไม้ | ไม้ละ {}% ({}) | {}x | ≥ {}⭐",
                                 eff_strat.short_tag(),
                                 st.effective_max_open_positions(&self.config),
                                 fmt_num_clean(st.effective_position_pct(&self.config)),
+                                risk_txt,
                                 fmt_num_clean(st.effective_leverage(&self.config)),
                                 st.effective_min_stars(&self.config)
                             );
@@ -330,13 +342,13 @@ impl TelegramBotController {
                     "🤖 <b>คำสั่งควบคุมพอร์ตจำลอง (Scanner-f)</b>\n",
                     "• /portfolio — ดูสรุปพอร์ตจำลอง + ปุ่มสั่งการ\n",
                     "• /strategy — เลือกกลยุทธ์ 5 แบบ + ดูสถิติ Win Rate/PnL แยกสาย\n",
-                    "• /settings — เปิดหน้าตั้งค่า Max ไม้ / ขนาด% / Leverage / ดาว\n",
-                    "• /set — ปรับค่าเอง เช่น <code>/set max 8 lev 15</code> หรือ <code>/set strategy trend</code> หรือ <code>/set default</code>\n",
+                    "• /settings — เปิดหน้าตั้งค่า Max ไม้ / ขนาด% / Risk% / Leverage / ดาว\n",
+                    "• /set — ปรับค่าเอง เช่น <code>/set risk 1.5 lev 15</code> หรือ <code>/set strategy trend</code> หรือ <code>/set default</code>\n",
                     "• /history — ดูประวัติการเทรด 10 รายการล่าสุด\n",
                     "• /stats — สถิติแยกตามประเภทสัญญาณ / ฝั่ง / ดาว / วิธีปิดไม้ (ดูว่าสัญญาณไหนทำให้ขาดทุน)\n",
                     "• /scan — สแกนตลาดและอัปเดตราคาทันที\n",
                     "• /pause — พักการเปิดออเดอร์ใหม่ชั่วคราว\n",
-                    "• /resume — เปิดรับออเดอร์ใหม่อีกครั้ง\n",
+                    "• /resume — เปิดรับออเดอร์ใหม่อีกครั้ง (รวมถึงปลดเบรกขาดทุนรายวัน)\n",
                     "• /closeall — ปิดออเดอร์จำลองทั้งหมดทันที (มีหน้ายืนยัน)\n",
                     "• /reset — รีเซ็ตพอร์ตจำลองกลับเป็นทุนเริ่มต้น (มีหน้ายืนยัน)"
                 );
@@ -449,7 +461,7 @@ impl TelegramBotController {
                         if let Ok(v) = raw_val.parse::<usize>() {
                             let st = self
                                 .paper_trader
-                                .update_runtime_settings(Some(v), None, None, None)
+                                .update_runtime_settings(Some(v), None, None, None, None)
                                 .await;
                             let eff = st.effective_max_open_positions(&self.config);
                             updated = Some((
@@ -463,7 +475,7 @@ impl TelegramBotController {
                         if let Ok(v) = raw_val.parse::<f64>() {
                             let st = self
                                 .paper_trader
-                                .update_runtime_settings(None, Some(v), None, None)
+                                .update_runtime_settings(None, Some(v), None, None, None)
                                 .await;
                             let eff = st.effective_position_pct(&self.config);
                             updated = Some((
@@ -477,7 +489,7 @@ impl TelegramBotController {
                         if let Ok(v) = raw_val.parse::<f64>() {
                             let st = self
                                 .paper_trader
-                                .update_runtime_settings(None, None, Some(v), None)
+                                .update_runtime_settings(None, None, Some(v), None, None)
                                 .await;
                             let eff = st.effective_leverage(&self.config);
                             updated = Some((
@@ -491,7 +503,7 @@ impl TelegramBotController {
                         if let Ok(v) = raw_val.parse::<u8>() {
                             let st = self
                                 .paper_trader
-                                .update_runtime_settings(None, None, None, Some(v))
+                                .update_runtime_settings(None, None, None, Some(v), None)
                                 .await;
                             let eff = st.effective_min_stars(&self.config);
                             let label = if eff >= 3 {
@@ -503,6 +515,25 @@ impl TelegramBotController {
                                 st,
                                 format!("✅ ตั้งเกณฑ์เข้าสัญญาณเป็น {} แล้ว", label),
                                 format!("✅ ปรับเกณฑ์รับสัญญาณเป็น {} แล้ว", label),
+                            ));
+                        }
+                    }
+                    "risk" => {
+                        if let Ok(v) = raw_val.parse::<f64>() {
+                            let st = self
+                                .paper_trader
+                                .update_runtime_settings(None, None, None, None, Some(v))
+                                .await;
+                            let eff = st.effective_risk_per_trade_pct(&self.config);
+                            let label = if eff > 0.0 {
+                                format!("คุมความเสี่ยง ≤ {}%/ไม้", fmt_num_clean(eff))
+                            } else {
+                                "ปิดคุมความเสี่ยง (ใช้ Size% คงที่)".to_string()
+                            };
+                            updated = Some((
+                                st,
+                                format!("✅ ตั้งค่า {} แล้ว", label),
+                                format!("✅ ปรับเป็น {} แล้ว (มีผลทันทีตั้งแต่ไม้ถัดไป)", label),
                             ));
                         }
                     }
@@ -720,6 +751,7 @@ pub enum ParsedSetCommand {
         position_pct: Option<f64>,
         leverage: Option<f64>,
         min_stars: Option<u8>,
+        risk_per_trade_pct: Option<f64>,
         strategy: Option<TradingStrategy>,
     },
 }
@@ -745,7 +777,7 @@ pub fn parse_set_command_args(args: &str) -> Result<ParsedSetCommand, String> {
 
     if tokens.is_empty() {
         return Err(
-            "กรุณาระบุค่าที่ต้องการ เช่น /set lev 15 หรือ /set strategy trend".to_string(),
+            "กรุณาระบุค่าที่ต้องการ เช่น /set risk 1.5 lev 15 หรือ /set strategy trend".to_string(),
         );
     }
 
@@ -760,6 +792,7 @@ pub fn parse_set_command_args(args: &str) -> Result<ParsedSetCommand, String> {
     let mut position_pct: Option<f64> = None;
     let mut leverage: Option<f64> = None;
     let mut min_stars: Option<u8> = None;
+    let mut risk_per_trade_pct: Option<f64> = None;
     let mut strategy: Option<TradingStrategy> = None;
     let mut updated_any = false;
 
@@ -772,7 +805,7 @@ pub fn parse_set_command_args(args: &str) -> Result<ParsedSetCommand, String> {
         }
         if i + 1 >= tokens.len() {
             return Err(format!(
-                "ยังไม่ได้ใส่ค่าหลัง `{}` (เช่น /set strategy trend หรือ /set lev 15)",
+                "ยังไม่ได้ใส่ค่าหลัง `{}` (เช่น /set strategy trend หรือ /set risk 1.5)",
                 raw_key
             ));
         }
@@ -837,9 +870,26 @@ pub fn parse_set_command_args(args: &str) -> Result<ParsedSetCommand, String> {
                 min_stars = Some((parsed as u8).clamp(1, 3));
                 updated_any = true;
             }
+            "risk" | "risk_pct" | "rpt" | "เสี่ยง" => {
+                let low = raw_val.to_lowercase();
+                if matches!(low.as_str(), "off" | "none" | "false" | "ปิด") {
+                    risk_per_trade_pct = Some(0.0);
+                    updated_any = true;
+                } else {
+                    let cleaned = raw_val.trim_end_matches('%').trim();
+                    let parsed = cleaned.parse::<f64>().map_err(|_| {
+                        format!("ความเสี่ยง `{}` ไม่ถูกต้อง (เช่น /set risk 1.5 หรือ /set risk off)", raw_val)
+                    })?;
+                    if !parsed.is_finite() || parsed < 0.0 {
+                        return Err("ความเสี่ยงต่อไม้ (%) ต้อง >= 0 (0.1–10% หรือ 0/off เพื่อปิด)".to_string());
+                    }
+                    risk_per_trade_pct = Some(if parsed == 0.0 { 0.0 } else { parsed.clamp(0.1, 10.0) });
+                    updated_any = true;
+                }
+            }
             _ => {
                 return Err(format!(
-                    "ไม่รู้จักหัวข้อ `{}` — ใช้ strategy, max, size, lev, stars หรือ default",
+                    "ไม่รู้จักหัวข้อ `{}` — ใช้ strategy, max, size, lev, stars, risk หรือ default",
                     raw_key
                 ));
             }
@@ -856,6 +906,7 @@ pub fn parse_set_command_args(args: &str) -> Result<ParsedSetCommand, String> {
         position_pct,
         leverage,
         min_stars,
+        risk_per_trade_pct,
         strategy,
     })
 }
@@ -866,6 +917,13 @@ fn fmt_num_clean(v: f64) -> String {
     } else {
         let s = format!("{:.2}", v);
         s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn price_received_label(position: &PaperPosition) -> String {
+    match position.last_price_received_at.as_ref() {
+        Some(time) => time.format("%d/%m/%Y %H:%M:%S UTC").to_string(),
+        None => "ไม่ทราบเวลา".to_string(),
     }
 }
 
@@ -881,8 +939,16 @@ pub fn render_dashboard_html(
     } else {
         0.0
     };
+    let now_utc = Utc::now();
+    let today_utc = now_utc.format("%Y-%m-%d").to_string();
+    let daily_breaker_paused = state.is_daily_loss_paused(&today_utc);
+    let daily_pct = state.daily_pnl_pct(&today_utc);
+    let sl_cooldown_cnt = state.active_symbol_cooldown_count(now_utc.timestamp());
+
     let status_badge = if state.paused_opening {
         "⏸️ พักเปิดไม้ใหม่ชั่วคราว"
+    } else if daily_breaker_paused {
+        "🛑 เบรกขาดทุนรายวันทำงาน (พักถึงพรุ่งนี้ UTC)"
     } else {
         "🟢 เปิดรับสัญญาณอัตโนมัติ"
     };
@@ -892,6 +958,12 @@ pub fn render_dashboard_html(
     let eff_pct = state.effective_position_pct(cfg);
     let eff_max = state.effective_max_open_positions(cfg);
     let eff_stars = state.effective_min_stars(cfg);
+    let eff_risk = state.effective_risk_per_trade_pct(cfg);
+    let risk_part = if eff_risk > 0.0 {
+        format!("เสี่ยง/ไม้ ≤ {}%", fmt_num_clean(eff_risk))
+    } else {
+        "Size คงที่".to_string()
+    };
     let custom_badge = if state.has_custom_settings() {
         " [ปรับเอง]"
     } else {
@@ -916,16 +988,17 @@ pub fn render_dashboard_html(
         strat_lock
     ));
     lines.push(format!(
-        "• ตั้งค่าไม้: <code>{}x | ไม้ละ {}% | สูงสุด {} ไม้ | ≥ {}⭐{}</code>",
+        "• ตั้งค่าไม้: <code>{}x | ไม้ละ {}% ({}) | สูงสุด {} ไม้ | ≥ {}⭐{}</code>",
         fmt_num_clean(eff_lev),
         fmt_num_clean(eff_pct),
+        risk_part,
         eff_max,
         eff_stars,
         custom_badge
     ));
     lines.push(format!(
-        "• มูลค่าพอร์ต (Equity): <code>${:.2}</code> (<code>{:+.2} USDT | {:+.2}%</code>)",
-        eq, net_usdt, net_pct
+        "• มูลค่าพอร์ต (Equity): <code>${:.2}</code> (<code>{:+.2} USDT | {:+.2}%</code> | วันนี้ <code>{:+.2}%</code>)",
+        eq, net_usdt, net_pct, daily_pct
     ));
     lines.push(format!(
         "• ทุนตั้งต้น: <code>${:.2}</code> | เงินว่าง: <code>${:.2}</code> | Margin ถืออยู่: <code>${:.2}</code>",
@@ -947,6 +1020,12 @@ pub fn render_dashboard_html(
         state.loss_count,
         state.max_drawdown_pct
     ));
+    if sl_cooldown_cnt > 0 {
+        lines.push(format!(
+            "• ⏳ พักเหรียญหลังโดน SL: <code>{} เหรียญ</code>",
+            sl_cooldown_cnt
+        ));
+    }
     lines.push(String::new());
 
     if state.open_positions.is_empty() {
@@ -971,7 +1050,11 @@ pub fn render_dashboard_html(
             let stage = if p.tp2_hit {
                 format!("TP1+TP2 (ถือ {:.0}%)", remain_pct)
             } else if p.tp1_hit {
-                format!("กันทุน BE (ถือ {:.0}%)", remain_pct)
+                if p.is_breakeven_or_better() {
+                    format!("กันทุน BE (ถือ {:.0}%)", remain_pct)
+                } else {
+                    format!("TP1 ลดเสี่ยง (ถือ {:.0}%)", remain_pct)
+                }
             } else {
                 "รอ TP1 (ถือ 100%)".to_string()
             };
@@ -986,11 +1069,12 @@ pub fn render_dashboard_html(
                 format_price(p.last_price)
             ));
             lines.push(format!(
-                "   uPnL: <code>{:+.2} USDT ({:+.1}%)</code> | SL: <code>${}</code> | {}",
+                "   uPnL: <code>{:+.2} USDT ({:+.1}%)</code> | SL: <code>${}</code> | {} | รับราคา {}",
                 p.unrealized_pnl(),
                 p.unrealized_roe_pct(),
                 format_price(p.current_sl),
-                stage
+                stage,
+                price_received_label(p)
             ));
         }
     }
@@ -1000,7 +1084,7 @@ pub fn render_dashboard_html(
         Local::now().format("%H:%M:%S")
     ));
 
-    let toggle_btn = if state.paused_opening {
+    let toggle_btn = if state.paused_opening || daily_breaker_paused {
         json!({ "text": "▶️ เปิดรับไม้ใหม่", "callback_data": "paper:resume" })
     } else {
         json!({ "text": "⏸️ พักเปิดไม้ใหม่", "callback_data": "paper:pause" })
@@ -1174,6 +1258,7 @@ pub fn render_settings_html(
     let eff_pct = state.effective_position_pct(cfg);
     let eff_lev = state.effective_leverage(cfg);
     let eff_stars = state.effective_min_stars(cfg);
+    let eff_risk = state.effective_risk_per_trade_pct(cfg);
 
     let eq = state.total_equity().max(0.0);
     let est_margin = eq * (eff_pct / 100.0);
@@ -1189,6 +1274,15 @@ pub fn render_settings_html(
         "เฉพาะ 3⭐ A+ Setup".to_string()
     } else {
         format!("≥ {}⭐ ขึ้นไป ({}–3 ดาว)", eff_stars, eff_stars)
+    };
+    let risk_desc = if eff_risk > 0.0 {
+        format!(
+            "≤ <code>{}%</code> ของ Equity ต่อไม้ (~<code>${:.2} USDT</code> สูงสุดเมื่อโดน SL)",
+            fmt_num_clean(eff_risk),
+            eq * (eff_risk / 100.0)
+        )
+    } else {
+        "<code>ปิด (ใช้ Size% คงที่ตามสัดส่วน Margin)</code>".to_string()
     };
 
     let mut lines = Vec::new();
@@ -1219,6 +1313,7 @@ pub fn render_settings_html(
         est_margin,
         eq
     ));
+    lines.push(format!("• คุมความเสี่ยงต่อไม้ (Risk): {}", risk_desc));
     lines.push(format!(
         "• ตัวคูณ Leverage: <code>{}x</code> (มูลค่าสัญญา ~<code>${:.2} USDT</code>/ไม้)",
         fmt_num_clean(eff_lev),
@@ -1226,11 +1321,12 @@ pub fn render_settings_html(
     ));
     lines.push(format!("• เกณฑ์เข้าสัญญาณ: <code>{}</code>", stars_desc));
     lines.push(format!(
-        "• โควตารวมสูงสุด (Max × Size): <code>{}%</code> | ค่าเริ่มต้น .env: <code>{} | {} ไม้ / {}% / {}x / ≥{}⭐</code>",
+        "• โควตารวมสูงสุด (Max × Size): <code>{}%</code> | ค่าเริ่มต้น .env: <code>{} | {} ไม้ / {}% / Risk ≤ {}% / {}x / ≥{}⭐</code>",
         fmt_num_clean(total_alloc_pct),
         cfg.scanner_strategy.short_tag(),
         cfg.paper_max_open_positions,
         fmt_num_clean(cfg.paper_position_pct),
+        fmt_num_clean(cfg.paper_risk_per_trade_pct),
         fmt_num_clean(cfg.paper_leverage),
         cfg.paper_min_stars
     ));
@@ -1255,9 +1351,9 @@ pub fn render_settings_html(
     }
 
     lines.push(String::new());
-    lines.push("🎛️ <b>กดปุ่มด้านล่าง (แถว: Max ไม้ → ขนาด% → Leverage → ดาว):</b>".to_string());
+    lines.push("🎛️ <b>กดปุ่มด้านล่าง (แถว: Max ไม้ → ขนาด% → Risk% → Leverage → ดาว):</b>".to_string());
     lines.push(
-        "💡 <b>หรือพิมพ์ปรับค่าละเอียด:</b> <code>/set strategy trend lev 15</code> · <code>/set max 8 size 12</code> · <code>/set stars 3</code> · <code>/set default</code>"
+        "💡 <b>หรือพิมพ์ปรับค่าละเอียด:</b> <code>/set risk 1.5 lev 15</code> · <code>/set max 8 size 12</code> · <code>/set stars 3</code> · <code>/set default</code>"
             .to_string(),
     );
     lines.push("<i>หมายเหตุ: ไม้ที่ถืออยู่แล้วคง Margin/Lev และแผน TP เดิม — ค่าใหม่มีผลตั้งแต่ไม้ถัดไป</i>".to_string());
@@ -1285,6 +1381,24 @@ pub fn render_settings_html(
             json!({ "text": label, "callback_data": format!("paper:set:size:{:.0}", s) })
         })
         .collect();
+
+    let risk_row: Vec<Value> = [
+        (0.5_f64, "0.5%"),
+        (1.0, "1%"),
+        (1.5, "1.5%"),
+        (2.0, "2%"),
+        (0.0, "ปิด(Size%)"),
+    ]
+    .iter()
+    .map(|&(r, txt)| {
+        let label = if (eff_risk - r).abs() < 0.01 {
+            format!("✅{}", txt)
+        } else {
+            txt.to_string()
+        };
+        json!({ "text": label, "callback_data": format!("paper:set:risk:{}", fmt_num_clean(r)) })
+    })
+    .collect();
 
     let lev_row: Vec<Value> = [3.0f64, 5.0, 10.0, 15.0, 20.0]
         .iter()
@@ -1318,7 +1432,7 @@ pub fn render_settings_html(
     ];
     let back_row = vec![json!({ "text": "⬅️ กลับหน้าพอร์ต", "callback_data": "paper:refresh" })];
 
-    let kb = json!([max_row, size_row, lev_row, stars_row, strat_footer_row, back_row]);
+    let kb = json!([max_row, size_row, risk_row, lev_row, stars_row, strat_footer_row, back_row]);
     (lines.join("\n"), kb)
 }
 
@@ -1345,14 +1459,15 @@ pub fn render_manage_html(state: &PaperPortfolioState) -> (String, Value) {
         };
         let pos_strat = TradingStrategy::from_str_lossy(&p.strategy).unwrap_or_default();
         lines.push(format!(
-            "• #{} {} <b>{}</b> [{}] | ราคา <code>${}</code> | uPnL <code>{:+.2} ({:+.1}%)</code>",
+            "• #{} {} <b>{}</b> [{}] | ราคา <code>${}</code> | uPnL <code>{:+.2} ({:+.1}%)</code> | รับราคา {}",
             p.id,
             side_icon,
             html_escape(&p.symbol),
             html_escape(pos_strat.short_tag()),
             format_price(p.last_price),
             upnl,
-            uroe
+            uroe,
+            price_received_label(p)
         ));
         rows.push(vec![json!({
             "text": format!("❌ ปิด #{} {} ({:+.2} USDT)", p.id, p.symbol, upnl),
@@ -1363,7 +1478,6 @@ pub fn render_manage_html(state: &PaperPortfolioState) -> (String, Value) {
         json!({ "text": "⬅️ กลับหน้าพอร์ต", "callback_data": "paper:refresh" }),
         json!({ "text": "❌ ปิดทุกไม้", "callback_data": "paper:close_all_prompt" }),
     ]);
-
     (lines.join("\n"), json!(rows))
 }
 
@@ -1692,6 +1806,7 @@ mod tests {
         cfg.paper_position_pct = 10.0;
         cfg.paper_max_open_positions = 5;
         cfg.paper_min_stars = 2;
+        cfg.paper_risk_per_trade_pct = 1.5;
 
         let mut st = PaperPortfolioState::new(1000.0);
         st.custom_strategy = Some("TREND_FOLLOW".to_string());
@@ -1703,7 +1818,7 @@ mod tests {
             signal_category: "RSI_OS".to_string(),
             timeframe: "5m+15m+1h".to_string(),
             strategy: "TREND_FOLLOW".to_string(),
-            tp1_close_pct: 25.0,
+            tp1_close_pct: 35.0,
             tp2_close_pct: 35.0,
             entry_price: 95000.0,
             initial_sl: 94000.0,
@@ -1713,15 +1828,17 @@ mod tests {
             tp3: 98500.0,
             leverage: 10.0,
             initial_margin: 100.0,
-            remaining_margin: 75.0,
+            remaining_margin: 65.0,
             initial_qty: 0.01,
-            remaining_qty: 0.0075,
-            remaining_fraction: 0.75,
+            remaining_qty: 0.0065,
+            remaining_fraction: 0.65,
             tp1_hit: true,
             tp2_hit: false,
+            be_locked: false,
             realized_pnl_trade: 4.0,
             fees_paid_trade: 0.5,
             last_price: 95800.0,
+            last_price_received_at: Some("2026-11-16T00:01:00Z".parse().unwrap()),
             opened_at: "2026-11-16T00:00:00Z".to_string(),
         });
 
@@ -1729,14 +1846,25 @@ mod tests {
         assert!(html.contains("&amp;"));
         assert!(html.contains("&lt;TEST&gt;"));
         assert!(html.contains("[Trend]"));
-        assert!(html.contains("กันทุน BE (ถือ 75%)"));
-        assert!(html.contains("10x | ไม้ละ 10% | สูงสุด 5 ไม้"));
+        assert!(html.contains("กันทุน BE (ถือ 65%)"));
+        assert!(html.contains("รับราคา 16/11/2026 00:01:00 UTC"));
+        assert!(html.contains("10x | ไม้ละ 10% (เสี่ยง/ไม้ ≤ 1.5%) | สูงสุด 5 ไม้"));
         let rows = kb.as_array().unwrap();
         assert_eq!(rows.len(), 6);
+        assert_eq!(rows[1][0]["callback_data"], "paper:pause");
         assert_eq!(rows[2][0]["callback_data"], "paper:stats");
         assert_eq!(rows[4][0]["callback_data"], "paper:strategy");
         assert_eq!(rows[4][1]["callback_data"], "paper:settings");
         assert_eq!(rows[5][0]["callback_data"], "paper:reset_prompt");
+
+        // Soft-Lock stage (SL still slightly below entry after TP1) + Daily Breaker badge
+        st.open_positions[0].current_sl = 94700.0;
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        st.daily_loss_paused_date = Some(today);
+        let (html_brk, kb_brk) = render_dashboard_html(&st, &cfg, None);
+        assert!(html_brk.contains("TP1 ลดเสี่ยง (ถือ 65%)"));
+        assert!(html_brk.contains("เบรกขาดทุนรายวันทำงาน"));
+        assert_eq!(kb_brk[1][0]["callback_data"], "paper:resume");
     }
 
     #[test]
@@ -1774,6 +1902,7 @@ mod tests {
         cfg.paper_position_pct = 10.0;
         cfg.paper_max_open_positions = 5;
         cfg.paper_min_stars = 2;
+        cfg.paper_risk_per_trade_pct = 1.5;
 
         let mut st = PaperPortfolioState::new(1000.0);
         st.custom_strategy = Some("SCALP_QUICK".to_string());
@@ -1786,17 +1915,20 @@ mod tests {
         assert!(html.contains("อัปเดตสำเร็จ"));
         assert!(html.contains("ปรับแต่งผ่าน Telegram"));
         assert!(html.contains("คำเตือน Leverage สูง (20x)"));
-        assert!(html.contains("~2.8%"));
+        assert!(html.contains("~2.5%"));
+        assert!(html.contains("คุมความเสี่ยงต่อไม้ (Risk)"));
         assert!(html.contains("คำเตือนสัดส่วน Margin เกิน 100% (8 × 20% = 160%)"));
         let rows = kb.as_array().unwrap();
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), 7);
         assert_eq!(rows[0][2]["text"], "✅8ไม้");
         assert_eq!(rows[1][3]["text"], "✅20%");
-        assert_eq!(rows[2][4]["text"], "✅20x");
-        assert_eq!(rows[3][1]["text"], "✅ เฉพาะ 3⭐ A+");
-        assert_eq!(rows[4][0]["callback_data"], "paper:strategy");
-        assert_eq!(rows[4][1]["callback_data"], "paper:cfg_default");
-        assert_eq!(rows[5][0]["callback_data"], "paper:refresh");
+        assert_eq!(rows[2][2]["text"], "✅1.5%");
+        assert_eq!(rows[2][2]["callback_data"], "paper:set:risk:1.5");
+        assert_eq!(rows[3][4]["text"], "✅20x");
+        assert_eq!(rows[4][1]["text"], "✅ เฉพาะ 3⭐ A+");
+        assert_eq!(rows[5][0]["callback_data"], "paper:strategy");
+        assert_eq!(rows[5][1]["callback_data"], "paper:cfg_default");
+        assert_eq!(rows[6][0]["callback_data"], "paper:refresh");
     }
 
     #[test]
@@ -1834,12 +1966,24 @@ mod tests {
             ParsedSetCommand::ResetToDefault
         );
         assert_eq!(
-            parse_set_command_args("max 8 size 12.5% lev 15x stars 3").unwrap(),
+            parse_set_command_args("max 8 size 12.5% lev 15x stars 3 risk 1.5%").unwrap(),
             ParsedSetCommand::Update {
                 max_open_positions: Some(8),
                 position_pct: Some(12.5),
                 leverage: Some(15.0),
                 min_stars: Some(3),
+                risk_per_trade_pct: Some(1.5),
+                strategy: None,
+            }
+        );
+        assert_eq!(
+            parse_set_command_args("risk off").unwrap(),
+            ParsedSetCommand::Update {
+                max_open_positions: None,
+                position_pct: None,
+                leverage: None,
+                min_stars: None,
+                risk_per_trade_pct: Some(0.0),
                 strategy: None,
             }
         );
@@ -1850,6 +1994,7 @@ mod tests {
                 position_pct: None,
                 leverage: Some(15.0),
                 min_stars: None,
+                risk_per_trade_pct: None,
                 strategy: Some(TradingStrategy::TrendFollow),
             }
         );
@@ -1860,6 +2005,7 @@ mod tests {
                 position_pct: None,
                 leverage: Some(125.0),
                 min_stars: None,
+                risk_per_trade_pct: None,
                 strategy: None,
             }
         );
